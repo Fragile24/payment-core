@@ -10,6 +10,7 @@ import java.util.Set;
  * PENDING --retry-----> PENDING
  * PENDING --exhausted-> FAILED
  * FAILED  --retry-----> PENDING
+ * FAILED  --replay----> PENDING
  * </pre>
  */
 public final class OutboxStateMachine {
@@ -25,6 +26,10 @@ public final class OutboxStateMachine {
 
 	public static boolean canTransition(OutboxStatus from, OutboxStatus to) {
 		return ALLOWED_TRANSITIONS.contains(new Transition(from, to));
+	}
+
+	public static boolean canReplay(OutboxStatus from) {
+		return from == OutboxStatus.FAILED;
 	}
 
 	public static OutboxStatus afterFailure(int attempts, int maxAttempts) {

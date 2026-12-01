@@ -26,6 +26,8 @@ public class SecurityConfiguration {
 	private static final String[] PUBLIC_ENDPOINTS = { "/actuator/health", "/actuator/health/**", "/actuator/info",
 			"/actuator/prometheus", "/error", "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**" };
 
+	private static final String OPS_ENDPOINTS = "/api/v1/ops/**";
+
 	private final SecurityProperties properties;
 
 	public SecurityConfiguration(SecurityProperties properties, Environment environment) {
@@ -42,6 +44,8 @@ public class SecurityConfiguration {
 			case JWT -> http.oauth2ResourceServer((oauth2) -> oauth2.jwt(Customizer.withDefaults()))
 				.authorizeHttpRequests((requests) -> requests.requestMatchers(PUBLIC_ENDPOINTS)
 					.permitAll()
+					.requestMatchers(OPS_ENDPOINTS)
+					.hasAuthority("SCOPE_" + properties.opsScope())
 					.anyRequest()
 					.authenticated());
 			case OPEN -> {

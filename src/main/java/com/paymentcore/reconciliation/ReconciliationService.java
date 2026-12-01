@@ -1,5 +1,7 @@
 package com.paymentcore.reconciliation;
 
+import com.paymentcore.common.api.InvalidQueryParameterException;
+import com.paymentcore.common.api.PageResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -29,6 +31,8 @@ public class ReconciliationService {
 
 	static final String JOB_NAME = "payment-reconciliation";
 
+	private static final int MAX_PAGE_SIZE = 100;
+
 	private static final Logger log = LoggerFactory.getLogger(ReconciliationService.class);
 
 	private final ReconciliationStore store;
@@ -55,11 +59,43 @@ public class ReconciliationService {
 	}
 
 	public ReconciliationOutcome reconcile() {
+		return reconcileInternal().outcome();
+	}
+
+	public ReconciliationTriggerResponse triggerManual() {
+		ExecutionResult result = reconcileInternal();
+		if (result.outcome() == ReconciliationOutcome.SKIPPED) {
+			throw new ReconciliationLeaseHeldException();
+		}
+		ReconciliationRunView run = runStore.findRunById(result.runId())
+			.orElseThrow(() -> new ReconciliationRunNotFoundException(result.runId()));
+		return new ReconciliationTriggerResponse(result.outcome(), run);
+	}
+
+	public PageResponse<ReconciliationRunView> listRuns(int page, int size) {
+		if (page < 0) {
+			throw new InvalidQueryParameterException("page", "Page index must be zero or greater.");
+		}
+		if (size < 1 || size > MAX_PAGE_SIZE) {
+			throw new InvalidQueryParameterException("size",
+					"Page size must be between 1 and " + MAX_PAGE_SIZE + ".");
+		}
+		return runStore.findRecentRuns(page, size);
+	}
+
+	public ReconciliationRunDetail getRun(UUID runId) {
+		ReconciliationRunView run = runStore.findRunById(runId)
+			.orElseThrow(() -> new ReconciliationRunNotFoundException(runId));
+		List<ReconciliationFindingView> findings = runStore.findFindingsByRunId(runId);
+		return new ReconciliationRunDetail(run, findings);
+	}
+
+	private ExecutionResult reconcileInternal() {
 		String owner = UUID.randomUUID().toString();
 		if (!jobLock.tryAcquire(JOB_NAME, owner, Instant.now().plus(properties.lockTtl()))) {
 			metrics.recordSkipped();
 			log.info("Reconciliation skipped: another instance holds job={}", JOB_NAME);
-			return ReconciliationOutcome.SKIPPED;
+			return new ExecutionResult(ReconciliationOutcome.SKIPPED, null);
 		}
 
 		UUID runId = runStore.start();
@@ -75,7 +111,7 @@ public class ReconciliationService {
 					runId, duration, summary.paymentsChecked(), summary.mismatches(), summary.repaired(),
 					summary.orphanProjections(), summary.outboxPending(), summary.outboxStuck(),
 					summary.outboxFailed());
-			return ReconciliationOutcome.COMPLETED;
+			return new ExecutionResult(ReconciliationOutcome.COMPLETED, runId);
 		}
 		catch (RuntimeException ex) {
 			runStore.fail(runId, ex);
@@ -92,6 +128,9 @@ public class ReconciliationService {
 				log.warn("Could not release reconciliation lease owner={}", owner, ex);
 			}
 		}
+	}
+
+	private record ExecutionResult(ReconciliationOutcome outcome, UUID runId) {
 	}
 
 	private ReconciliationSummary sweep() {

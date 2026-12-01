@@ -119,7 +119,7 @@ flowchart TB
 | Layer | Technology | Role in Architecture |
 | --- | --- | --- |
 | **Language & Runtime** | Java 21 (Temurin), Spring Boot 4.1.2 | Virtual-thread ready runtime, strict constructor-bound `@Validated` configuration, RFC 9457 Problem Details |
-| **Transactional Store** | PostgreSQL 17 + Flyway (`V1`–`V8`) | ACID source of truth, row-level pessimistic locking (`SELECT ... FOR UPDATE`), schema-level state invariants, distributed job lease |
+| **Transactional Store** | PostgreSQL 17 + Flyway (`V1`–`V9`) | ACID source of truth, row-level pessimistic locking (`SELECT ... FOR UPDATE`), schema-level state invariants, distributed job lease |
 | **Message Broker** | RabbitMQ 4 (AMQP 0-9-1) | Durable topic exchange (`payment.events`), correlated publisher confirms, mandatory unroutable returns, dead-letter topology (`payment.events.dlx`) |
 | **Cache Infrastructure** | Redis 8 | Provisioned in local stack & Testcontainers for rate limiting and hot idempotency caching |
 | **Security** | Spring Security + OAuth2 Resource Server | Explicit `SecurityMode` (`OPEN` for local sandbox, `JWT` for OIDC bearer auth); fail-fast startup policy in `prod` if `OPEN` |
@@ -135,8 +135,8 @@ The codebase is organized into four top-level bounded packages under `com.paymen
 ```text
 src/main/java/com/paymentcore
 ├── common                         # Cross-cutting infrastructure (zero dependencies on feature modules)
-│   ├── api                        # Generic RFC 9457 Problem Details handler, PageResponse contract
-│   ├── config                     # SecurityMode, SecurityModePolicy (prod fail-fast), OpenAPI config
+│   ├── api                        # Generic RFC 9457 Problem Details handler, PageResponse, query validation
+│   ├── config                     # SecurityMode, SecurityModePolicy (prod fail-fast), scoped ops auth, OpenAPI
 │   └── observability              # RequestIdFilter (header validation, UUID generation, MDC lifecycle)
 │
 ├── payment                        # Core write-side domain & outbox publisher (independent of ledger/reconciliation)
@@ -153,22 +153,26 @@ src/main/java/com/paymentcore
 │   ├── event                      # Published contract: PaymentCreatedEvent, PaymentStatusChangedEvent,
 │   │                              # PaymentEventType, PaymentEventHeaders & RabbitMQ exchange/queue/DLQ topology
 │   └── outbox                     # OutboxEvent, OutboxStateMachine, OutboxPublisher, ConfirmedMessagePublisher,
-│                                  # OutboxImmediateDispatcher, OutboxScheduler, OutboxHealthIndicator
+│                                  # OutboxImmediateDispatcher, OutboxScheduler, OutboxHealthIndicator,
+│                                  # OutboxOpsController, OutboxOpsService, OutboxOpsExceptionHandler
 │
-├── ledger                         # Read-model projection consumer (depends on payment.event only)
+├── ledger                         # Read-model projection consumer & queries (depends on payment.event only)
 │   ├── LedgerConsumerConfiguration # Listener container (retry + DLQ) and the JSON message converter
 │   ├── PaymentProjectionListener  # Queue listener on payment.projection
 │   ├── PaymentProjectionService   # Atomic deduplication + version-guarded projection update
-│   ├── PaymentProjectionStore     # Single-statement projection upserts (event apply, repair)
+│   ├── PaymentProjectionStore     # Single-statement projection upserts, repair, and filtered read queries
+│   ├── PaymentProjectionController # Read-model query API (/api/v1/payment-projections)
+│   ├── PaymentProjectionQueryService # Filter validation, normalization, and paginated search
 │   └── ProcessedEventStore        # INSERT ... ON CONFLICT DO NOTHING delivery deduplication
 │
-└── reconciliation                 # Self-healing background verification (SQL over the tables, + lease)
+└── reconciliation                 # Self-healing background verification & ops API (SQL over the tables, + lease)
     ├── DatabaseJobLock            # PostgreSQL lease (scheduled_job_lock) preventing concurrent sweeps
     ├── ReconciliationScheduler    # Periodic trigger
-    ├── ReconciliationService      # Sweep: compares payments vs projection & outbox backlog, records findings
+    ├── ReconciliationService      # Sweep & ops queries/manual trigger behind the distributed lease
+    ├── ReconciliationOpsController # Ops API (/api/v1/ops/reconciliation/runs)
     ├── ReconciliationStore        # Drift, orphan and backlog queries
     ├── ProjectionRepairer         # Rebuilds missing/stale projections from source of truth
-    └── ReconciliationRunStore     # Persists reconciliation_runs and reconciliation_findings
+    └── ReconciliationRunStore     # Persists and queries reconciliation_runs and reconciliation_findings
 ```
 
 ### Enforced Architectural Rules (`ArchitectureTest`)
@@ -187,7 +191,7 @@ src/main/java/com/paymentcore
 
 ## 4. Data Model & Database Invariants
 
-Flyway manages 9 tables across migrations [`V1` through `V8`](src/main/resources/db/migration). PostgreSQL constraints guarantee that invalid states cannot be persisted even if application logic is bypassed:
+Flyway manages 9 tables across migrations [`V1` through `V9`](src/main/resources/db/migration). PostgreSQL constraints guarantee that invalid states cannot be persisted even if application logic is bypassed:
 
 | Table | Migration | Purpose | Key Database Invariants & Indexes |
 | --- | --- | --- | --- |
@@ -195,10 +199,10 @@ Flyway manages 9 tables across migrations [`V1` through `V8`](src/main/resources
 | `idempotency_keys` | `V3`, `V4`, `V7` | Client request deduplication & response snapshot | `uq_idempotency_keys_key` (`UNIQUE`), `fk_idempotency_keys_payment`, `idx_idempotency_keys_created_at` |
 | `payment_audit_logs` | `V1`–`V3` | Append-only state transition history | `fk_payment_audit_logs_payment`, `ck_payment_audit_event_type`, `ck_payment_audit_from_status`, `ck_payment_audit_to_status` |
 | `outbox_events` | `V3`, `V4` | Transactional outbox queue | `ck_outbox_events_status` (`PENDING`, `PUBLISHED`, `FAILED`), polling index `idx_outbox_events_due` on `(status, next_attempt_at)`, partial `idx_outbox_events_failed` on failed rows |
-| `payment_projection` | `V5`, `V8` | Read-optimized query projection | Primary key `payment_id`, updated via atomic `ON CONFLICT DO UPDATE WHERE version < excluded.version` |
+| `payment_projection` | `V5`, `V8`, `V9` | Read-optimized query projection | Primary key `payment_id`, updated via atomic `ON CONFLICT DO UPDATE WHERE version < excluded.version`, query indexes on `(status, updated_at, payment_id)`, `(currency, updated_at, payment_id)`, `(updated_at, payment_id)` |
 | `processed_events` | `V5` | Consumer delivery deduplication log | Composite PK `(event_id, consumer)` used with `INSERT ... ON CONFLICT DO NOTHING` |
 | `scheduled_job_lock` | `V6` | Distributed scheduler lease | PK `job_name`, `locked_until`, `locked_by` acquired via atomic conditional `UPDATE` |
-| `reconciliation_runs` | `V6` | Audit record of each reconciliation sweep | `ck_reconciliation_runs_status` (`RUNNING`, `COMPLETED`, `FAILED`), counters for checked/mismatches/repaired/orphans/outbox |
+| `reconciliation_runs` | `V6`, `V9` | Audit record of each reconciliation sweep | `ck_reconciliation_runs_status` (`RUNNING`, `COMPLETED`, `FAILED`), counters for checked/mismatches/repaired/orphans/outbox, index `idx_reconciliation_runs_started_at` |
 | `reconciliation_findings` | `V6` | Individual anomalies found during a sweep | `fk_reconciliation_findings_run`; the `type` vocabulary is owned by `ReconciliationFindingType` (`MISSING_PROJECTION`, `STALE_PROJECTION`, `ORPHAN_PROJECTION`, `OUTBOX_PENDING_STUCK`, `OUTBOX_FAILED`) |
 
 ---
@@ -313,6 +317,8 @@ docker compose up -d --wait
 
 ## 7. API Reference
 
+### Write & Source-of-Truth Endpoints
+
 | Method | Path | Description | Success Status & Headers |
 | --- | --- | --- | --- |
 | `POST` | `/api/v1/payments` | Create a payment (requires `Idempotency-Key` header) | `201 Created` (`Idempotency-Outcome: CREATED`) or `200 OK` (`Idempotency-Outcome: REPLAYED`) |
@@ -324,6 +330,25 @@ docker compose up -d --wait
 | `GET` | `/api/v1/payments/{id}` | Retrieve a payment by UUID | `200 OK` |
 | `GET` | `/api/v1/payments?page=0&size=20` | Paginated list of payments (newest first) | `200 OK` |
 | `GET` | `/api/v1/payments/{id}/audit` | Chronological audit trail for a payment | `200 OK` |
+
+### Read-Model Query Endpoints (`payment_projection`)
+
+| Method | Path | Description | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/payment-projections/{paymentId}` | Retrieve one projected payment | `200 OK` or `404 PAYMENT_PROJECTION_NOT_FOUND` |
+| `GET` | `/api/v1/payment-projections` | Filtered search on `payment_projection` | Query params: `status`, `currency`, `minAmount`, `maxAmount`, `updatedAfter`, `updatedBefore`, `page`, `size` (max `100`) |
+
+### Operational Endpoints (`/api/v1/ops/**`, requires `SCOPE_payments:ops` in `JWT` mode)
+
+| Method | Path | Description | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/ops/outbox` | List outbox events (newest first) | Optional `status` filter (`PENDING`, `PUBLISHED`, `FAILED`), `page`, `size`; omits raw `payload` |
+| `GET` | `/api/v1/ops/outbox/{outboxEventId}` | Inspect one outbox event | `200 OK` or `404 OUTBOX_EVENT_NOT_FOUND` |
+| `POST` | `/api/v1/ops/outbox/{outboxEventId}/replay` | Replay one `FAILED` outbox event | Resets `attempts=0`, clears `lastError`, transitions `FAILED → PENDING` and dispatches post-commit; `409 INVALID_OUTBOX_STATE` otherwise |
+| `POST` | `/api/v1/ops/outbox/replay-failed?limit=50` | Batch replay oldest `FAILED` outbox events | `limit` in `1..100` (`400 INVALID_PARAMETER` otherwise) |
+| `GET` | `/api/v1/ops/reconciliation/runs` | List reconciliation runs (newest first) | Query params: `page`, `size` (max `100`) |
+| `GET` | `/api/v1/ops/reconciliation/runs/{runId}` | Inspect one reconciliation run and its findings | `200 OK` or `404 RECONCILIATION_RUN_NOT_FOUND` |
+| `POST` | `/api/v1/ops/reconciliation/runs` | Trigger a lease-guarded reconciliation sweep | `200 OK` with run summary, or `409 RECONCILIATION_LEASE_HELD` |
 
 ### End-to-End Walkthrough
 
@@ -385,8 +410,8 @@ All validation, state conflict, idempotency conflict, and not-found errors retur
 
 Authentication posture is controlled by the explicit `SecurityMode` enum (`app.security.mode`):
 
-- **`OPEN` (Default for local sandbox):** Permits all payment endpoints without bearer tokens and logs an explicit warning at startup.
-- **`JWT` (OAuth2 Resource Server):** Requires a valid JWT bearer token (`Authorization: Bearer <token>`) on all `/api/v1/payments/**` endpoints.
+- **`OPEN` (Default for local sandbox):** Permits all payment, projection, and operational endpoints without bearer tokens and logs an explicit warning at startup.
+- **`JWT` (OAuth2 Resource Server):** Requires a valid JWT bearer token (`Authorization: Bearer <token>`) on `/api/v1/payments/**` and `/api/v1/payment-projections/**`, and additionally requires `SCOPE_<ops-scope>` (default `SCOPE_payments:ops`, configurable via `SECURITY_OPS_SCOPE`) on `/api/v1/ops/**`.
 - **Production Fail-Fast Guard (`SecurityModePolicy`):** When the `prod` profile is active, the application **refuses to start** if `app.security.mode=OPEN`. Furthermore, `prod` disables Swagger UI/OpenAPI endpoints and hides detailed actuator health internals (`show-details: never`).
 
 Run in production-hardened JWT mode:
@@ -405,7 +430,7 @@ $env:OAUTH2_ISSUER_URI = "https://issuer.example.com/realms/payments"
 | --- | --- |
 | **Correlation (`X-Request-Id`)** | `RequestIdFilter` accepts client `X-Request-Id` matching `[A-Za-z0-9._:-]{8,64}` (rejecting log-forging control characters) or generates a UUID, binds it to SLF4J MDC (`requestId`), echoes it in the response header, and attaches it to RFC 9457 Problem Details. |
 | **Structured Logs** | Human-readable console format with `[requestId]` in `local`/default profiles; **Elastic Common Schema (ECS) JSON** on stdout in `prod`. Never logs PANs, secrets, or raw payment bodies. |
-| **Metrics (Bounded Cardinality)** | All tags use bounded enums only (never high-cardinality IDs):<br/>• `payment.created{outcome=CREATED\|REPLAYED}`<br/>• `payment.transition{action, outcome=APPLIED\|REPLAYED}`<br/>• `outbox.publish{result=confirmed\|failed, reason}` & `outbox.publish.duration`<br/>• `payment.projection.events{eventType, outcome=processed\|duplicate\|failed}`<br/>• `reconciliation.runs{result}`, `reconciliation.findings{type}`, `reconciliation.repaired`, `reconciliation.duration` |
+| **Metrics (Bounded Cardinality)** | All tags use bounded enums only (never high-cardinality IDs):<br/>• `payment.created{outcome=CREATED\|REPLAYED}`<br/>• `payment.transition{action, outcome=APPLIED\|REPLAYED}`<br/>• `outbox.publish{result=confirmed\|failed, reason}` & `outbox.publish.duration`<br/>• `outbox.replay{mode=single\|batch}`<br/>• `payment.projection.events{eventType, outcome=processed\|duplicate\|failed}`<br/>• `reconciliation.runs{result}`, `reconciliation.findings{type}`, `reconciliation.repaired`, `reconciliation.duration` |
 | **Health Probes** | `/actuator/health/liveness` & `/actuator/health/readiness` enabled. `OutboxHealthIndicator` reports `UP` during normal retry backlogs (preventing pod restart loops during transient broker outages) and turns `DOWN` only when `FAILED` events exceed `OUTBOX_FAILED_HEALTH_THRESHOLD`. |
 
 ---
@@ -424,6 +449,7 @@ All custom properties are bound to immutable `@Validated` Java records (`OutboxP
 | `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Redis address |
 | `SPRING_PROFILES_ACTIVE` | *(unset)* | `local` (debug logs), `jwt` (OAuth2 Resource Server), `prod` (hardened) |
 | `SECURITY_MODE` | `OPEN` (`JWT` in `prod`) | `OPEN` or `JWT` (`prod` rejects `OPEN` at startup) |
+| `SECURITY_OPS_SCOPE` | `payments:ops` | Required JWT scope (`SCOPE_<value>`) for `/api/v1/ops/**` in `JWT` mode |
 | `OAUTH2_ISSUER_URI` | *(unset)* | OIDC issuer URI when `JWT` mode is active |
 | `OUTBOX_ENABLED` | `true` | Enable scheduled outbox retry polling |
 | `OUTBOX_MAX_ATTEMPTS` | `5` | Max publish attempts before a row transitions to `FAILED` |
@@ -461,10 +487,11 @@ Integration tests use **Testcontainers** with pinned PostgreSQL 17, RabbitMQ 4, 
 | [`PaymentMessagingConfigurationTest`](src/test/java/com/paymentcore/payment/event/PaymentMessagingConfigurationTest.java) & [`OutboxHealthIndicatorTest`](src/test/java/com/paymentcore/payment/outbox/OutboxHealthIndicatorTest.java) | DLQ arguments and bindings on the topology; health contributor thresholds (pending rows are detail, exhausted rows turn `DOWN`) |
 | [`OutboxBrokerFailureIntegrationTest`](src/test/java/com/paymentcore/payment/outbox/OutboxBrokerFailureIntegrationTest.java) | Stops RabbitMQ inside the container (`rabbitmqctl stop_app`), verifies payment API still succeeds with outbox `PENDING` (`attempts=1`, `last_error` populated), restarts RabbitMQ, and verifies automatic recovery via scheduler |
 | [`ConfirmedMessagePublisherTest`](src/test/java/com/paymentcore/payment/outbox/ConfirmedMessagePublisherTest.java) & [`OutboxPublisherTest`](src/test/java/com/paymentcore/payment/outbox/OutboxPublisherTest.java) | Correlated ACK, broker NACK, confirm timeout, mandatory unroutable return, and connection failure state transitions |
-| [`LedgerConsumerIntegrationTest`](src/test/java/com/paymentcore/ledger/LedgerConsumerIntegrationTest.java) | End-to-end outbox → RabbitMQ → `payment_projection` flow, duplicate `messageId` suppression via `processed_events`, out-of-order stale version rejection, poison JSON routing to `payment.projection.dlq` |
-| [`ReconciliationIntegrationTest`](src/test/java/com/paymentcore/reconciliation/ReconciliationIntegrationTest.java) & [`ProjectionMismatchTest`](src/test/java/com/paymentcore/reconciliation/ProjectionMismatchTest.java) | Detection and repair of `MISSING_PROJECTION` and `STALE_PROJECTION` (status, version, amount or currency), truthful finding details, reporting of `ORPHAN_PROJECTION` and `OUTBOX_FAILED`, idempotency across consecutive sweeps, distributed lease contention (`SKIPPED`) |
+| [`LedgerConsumerIntegrationTest`](src/test/java/com/paymentcore/ledger/LedgerConsumerIntegrationTest.java) & [`PaymentProjectionQueryIntegrationTest`](src/test/java/com/paymentcore/ledger/PaymentProjectionQueryIntegrationTest.java) | End-to-end outbox → RabbitMQ → `payment_projection` flow, duplicate `messageId` suppression, out-of-order stale version rejection, DLQ routing, and filtered/paginated read-model queries |
+| [`OutboxOpsIntegrationTest`](src/test/java/com/paymentcore/payment/outbox/OutboxOpsIntegrationTest.java) | Listing/fetching outbox events, single and batch `FAILED` replay with post-commit delivery and `outbox.replay` metrics, `409 INVALID_OUTBOX_STATE` guards |
+| [`ReconciliationIntegrationTest`](src/test/java/com/paymentcore/reconciliation/ReconciliationIntegrationTest.java), [`ReconciliationOpsIntegrationTest`](src/test/java/com/paymentcore/reconciliation/ReconciliationOpsIntegrationTest.java) & [`ProjectionMismatchTest`](src/test/java/com/paymentcore/reconciliation/ProjectionMismatchTest.java) | Detection and repair of `MISSING_PROJECTION` and `STALE_PROJECTION`, truthful finding details, `ORPHAN_PROJECTION` and `OUTBOX_FAILED`, distributed lease contention (`SKIPPED` / `409 RECONCILIATION_LEASE_HELD`), and ops run history/manual trigger |
 | [`RequestIdFilterTest`](src/test/java/com/paymentcore/common/observability/RequestIdFilterTest.java) & [`RequestIdIntegrationTest`](src/test/java/com/paymentcore/common/observability/RequestIdIntegrationTest.java) | Header propagation, malformed/control-character header rejection, Problem Details correlation |
-| [`SecurityModePolicyTest`](src/test/java/com/paymentcore/common/config/SecurityModePolicyTest.java) | Fail-fast startup rejection when `prod` profile is paired with `SecurityMode.OPEN` |
+| [`SecurityModePolicyTest`](src/test/java/com/paymentcore/common/config/SecurityModePolicyTest.java) & [`SecurityAuthorizationTest`](src/test/java/com/paymentcore/common/config/SecurityAuthorizationTest.java) | Fail-fast startup rejection when `prod` profile is paired with `SecurityMode.OPEN`, and `SCOPE_payments:ops` enforcement on `/api/v1/ops/**` |
 | [`PaymentLifecycleTest`](src/test/java/com/paymentcore/payment/domain/PaymentLifecycleTest.java) & [`OutboxStateMachineTest`](src/test/java/com/paymentcore/payment/outbox/OutboxStateMachineTest.java) | The full transition table (allowed edges and the statuses that accept no action), replay recognition, and a check that every action stamps exactly its target lifecycle timestamp |
 | [`ArchitectureTest`](src/test/java/com/paymentcore/architecture/ArchitectureTest.java) | ArchUnit rules for domain purity, controller/repository separation, cross-module isolation (`common`, `payment`, `ledger`, `reconciliation`), slice cycle freedom, and zero field injection |
 
@@ -492,7 +519,7 @@ Detailed design rationale and incident procedures live alongside the code in [`d
 
 ## 13. Roadmap
 
-1. **Outbox & DLQ Operations API:** Admin endpoints for replaying `FAILED` outbox rows and controlled DLQ redrive without manual SQL.
+1. **DLQ Redrive Operations:** Controlled RabbitMQ DLQ inspection and redrive endpoints complementing the outbox and reconciliation operations API.
 2. **Idempotency Retention & Multi-Tenancy:** Scheduled cleanup job using `idx_idempotency_keys_created_at` and merchant-scoped idempotency keys (`(merchant_id, idempotency_key)`).
 3. **Partial & Multi-Capture / Multi-Refund Ledger:** Separate `refunds` / `captures` child entities with cumulative amount invariants.
 4. **Redis Rate Limiting & Hot Idempotency Cache:** Wire the provisioned Redis 8 instance for per-merchant token-bucket rate limiting and fast-path idempotency lookups.

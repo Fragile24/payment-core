@@ -75,21 +75,31 @@ detail `pending` climbing, queue `payment.created` not receiving.
 
 Rows are kept for inspection; nothing retries them automatically.
 
-1. Inspect one row:
+1. Inspect failed rows via the Ops API (requires `SCOPE_payments:ops` in `JWT` mode):
+   ```bash
+   curl -s "http://localhost:8080/api/v1/ops/outbox?status=FAILED&page=0&size=20"
+   ```
+   Or via SQL for payload inspection:
    ```sql
    SELECT id, aggregate_id, event_type, attempts, last_error, created_at
    FROM outbox_events WHERE status = 'FAILED' ORDER BY created_at LIMIT 10;
    ```
 2. Fix the cause first (binding, broker capacity, payload). Replaying a poison
    payload only produces another `FAILED` row.
-3. Replay manually and re-arm the scheduler:
+3. Replay one row or a bounded batch via the Ops API (uses `OutboxStateMachine`
+   and emits `outbox.replay` metrics):
+   ```bash
+   curl -i -X POST "http://localhost:8080/api/v1/ops/outbox/<id>/replay"
+   # Or batch replay up to 100 oldest FAILED rows:
+   curl -i -X POST "http://localhost:8080/api/v1/ops/outbox/replay-failed?limit=50"
+   ```
+4. Break-glass SQL fallback (only if the service cannot handle HTTP requests):
    ```sql
    UPDATE outbox_events
    SET status = 'PENDING', attempts = 0, next_attempt_at = now(), last_error = NULL
    WHERE id = '<id>' AND status = 'FAILED';
    ```
-   This bypasses the state machine, so it is an operator-only action; keep it
-   recorded in the incident ticket.
+   This bypasses the state machine, so keep it recorded in the incident ticket.
 
 ## Playbook 5 — Dead-letter queue has messages
 
@@ -143,7 +153,10 @@ them. Record whichever path you take in the change ticket.
 **Signals:** `reconciliation.findings{type=...}` above zero, new
 `reconciliation_findings` rows, consumer lag on `payment.projection`.
 
-1. Read the last runs:
+1. Read the last runs via the Ops API (or SQL):
+   ```bash
+   curl -s "http://localhost:8080/api/v1/ops/reconciliation/runs?page=0&size=5"
+   ```
    ```sql
    SELECT id, started_at, status, payments_checked, mismatches, repaired,
           orphan_projections, outbox_pending, outbox_stuck, outbox_failed
@@ -152,6 +165,9 @@ them. Record whichever path you take in the change ticket.
    LIMIT 5;
    ```
 2. Break down the findings of a run:
+   ```bash
+   curl -s "http://localhost:8080/api/v1/ops/reconciliation/runs/<run-id>"
+   ```
    ```sql
    SELECT type, count(*) FROM reconciliation_findings
    WHERE run_id = '<run-id>' GROUP BY type;
@@ -184,9 +200,13 @@ them. Record whichever path you take in the change ticket.
    UPDATE scheduled_job_lock SET locked_until = now()
    WHERE job_name = 'payment-reconciliation';
    ```
-6. There is no admin endpoint to force a run yet; a restart triggers the
-   configured initial delay. Use the records above rather than improvising
-   repairs.
+6. Trigger an on-demand lease-guarded reconciliation sweep after fixing drift
+   or replaying events:
+   ```bash
+   curl -i -X POST "http://localhost:8080/api/v1/ops/reconciliation/runs"
+   ```
+   Returns `200 OK` with the run summary, or `409 RECONCILIATION_LEASE_HELD` if
+   another instance is currently sweeping.
 
 ## Escalation
 

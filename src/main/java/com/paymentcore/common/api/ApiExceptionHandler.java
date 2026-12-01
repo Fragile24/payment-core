@@ -65,6 +65,16 @@ public class ApiExceptionHandler {
 		return problem;
 	}
 
+	@ExceptionHandler(InvalidQueryParameterException.class)
+	ProblemDetail handleInvalidQueryParameter(InvalidQueryParameterException ex, HttpServletRequest request) {
+		ProblemDetail problem = problem(HttpStatus.BAD_REQUEST, "INVALID_PARAMETER", "Invalid request parameter",
+				ex.getMessage(), request);
+		if (ex.getField() != null) {
+			problem.setProperty("field", ex.getField());
+		}
+		return problem;
+	}
+
 	@ExceptionHandler(HttpMessageNotReadableException.class)
 	ProblemDetail handleUnreadableBody(HttpMessageNotReadableException ex, HttpServletRequest request) {
 		return problem(HttpStatus.BAD_REQUEST, "MALFORMED_REQUEST_BODY", "Malformed request body",

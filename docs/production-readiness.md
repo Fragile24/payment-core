@@ -173,7 +173,9 @@ Suggested alerts:
 - The `prod` profile defaults to `JWT` and disables Swagger/OpenAPI at runtime;
   the API contract is still generated and reviewed at build time.
 - Public surface: health, info, Prometheus, Swagger (non-prod). Everything else
-  is authenticated in JWT mode.
+  is authenticated in JWT mode, and `/api/v1/ops/**` requires `SCOPE_<ops-scope>`
+  (default `payments:ops`) so regular payment callers cannot trigger outbox
+  replays or reconciliation sweeps.
 - `management.endpoints.web.exposure.include` is restricted per profile
   (`health,info,prometheus` in prod).
 
@@ -250,7 +252,7 @@ entry. If it does not, the alert is noise.
 ## 8. Known gaps (deliberate, documented)
 
 1. Idempotency key retention/cleanup job.
-2. Outbox replay endpoint for `FAILED` rows (today: controlled SQL, see runbook).
+2. RabbitMQ DLQ inspection/redrive endpoints (complementing the outbox replay and reconciliation ops API).
 3. Split the projection consumer into its own deployable when its load diverges
    from the payment API.
 4. Quorum queues instead of classic durable queues for stronger broker-side

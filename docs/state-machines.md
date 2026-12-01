@@ -107,9 +107,14 @@ PENDING ──success──────────────> PUBLISHED
 PENDING ──failure, attempts<N──> PENDING (next_attempt_at)
 PENDING ──attempts>=N──────────> FAILED
 FAILED  ──manual retry─────────> PENDING
+FAILED  ──replay───────────────> PENDING (attempts=0, last_error=NULL)
 ```
 
 - Model: `OutboxEvent`, `OutboxStatus`, `OutboxStateMachine`
+- Table: `outbox_events` with `ck_outbox_events_status`
+- Operator replay (`OutboxEvent.replay()`) is exposed via `/api/v1/ops/outbox`
+  and resets `attempts` to `0`, clears `lastError`, and triggers immediate
+  post-commit dispatch.
 - Table: `outbox_events` with `ck_outbox_events_status`
 - Every payment mutation inserts an outbox row in the same database
   transaction as the payment and audit row.
@@ -211,10 +216,11 @@ per-payment sequence or a UUIDv7 event id.
 
 `SecurityMode` is an explicit enum:
 
-- `OPEN` — local sandbox; all payment endpoints are permitted and a startup
-  warning is logged.
+- `OPEN` — local sandbox; all payment, projection, and operational endpoints are
+  permitted and a startup warning is logged.
 - `JWT` — OAuth2 Resource Server; all non-public endpoints require a bearer
-  token.
+  token, and `/api/v1/ops/**` additionally requires `SCOPE_<ops-scope>`
+  (default `SCOPE_payments:ops`).
 
 Configuration:
 
@@ -222,6 +228,7 @@ Configuration:
 app:
   security:
     mode: ${SECURITY_MODE:OPEN}
+    ops-scope: ${SECURITY_OPS_SCOPE:payments:ops}
 ```
 
 The `jwt` profile sets `JWT` and configures
@@ -239,7 +246,8 @@ These are explicit in configuration or documentation, but not business state:
   into `idempotency_keys`, adds lifecycle constraints, and creates the outbox
   table. V4 adds operational indexes, V5 creates the projection read model and
   delivery-idempotency tables, V6 creates the reconciliation tables and job
-  lease.
+  lease, V7–V8 clean up write-only columns, and V9 adds query indexes for
+  `payment_projection` and `reconciliation_runs`.
 - **Scheduling:** `@Scheduled` owns the outbox retry tick and the reconciliation
   tick. The reconciliation lease lives in PostgreSQL, not in the JVM, so two
   replicas cannot sweep at the same time.

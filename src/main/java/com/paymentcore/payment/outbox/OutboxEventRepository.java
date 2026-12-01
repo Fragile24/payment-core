@@ -1,6 +1,7 @@
 package com.paymentcore.payment.outbox;
 
 import jakarta.persistence.LockModeType;
+import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
@@ -26,5 +27,12 @@ public interface OutboxEventRepository extends JpaRepository<OutboxEvent, UUID> 
 	List<UUID> findDueIds(@Param("status") OutboxStatus status, @Param("now") Instant now, Pageable pageable);
 
 	long countByStatus(OutboxStatus status);
+
+	Page<OutboxEvent> findByStatusOrderByCreatedAtDesc(OutboxStatus status, Pageable pageable);
+
+	Page<OutboxEvent> findAllByOrderByCreatedAtDesc(Pageable pageable);
+
+	@Query("select e.id from OutboxEvent e where e.status = :status order by e.createdAt asc")
+	List<UUID> findIdsByStatusOrderByCreatedAtAsc(@Param("status") OutboxStatus status, Pageable pageable);
 
 }

@@ -118,6 +118,20 @@ public class OutboxEvent {
 		this.nextAttemptAt = Instant.now();
 	}
 
+	/**
+	 * Operator replay of a {@code FAILED} outbox row: resets the attempt budget
+	 * and error and schedules immediate re-delivery.
+	 */
+	public void replay() {
+		if (!OutboxStateMachine.canReplay(this.status)) {
+			throw new OutboxStateException(this.status, OutboxStatus.PENDING);
+		}
+		this.status = OutboxStatus.PENDING;
+		this.attempts = 0;
+		this.lastError = null;
+		this.nextAttemptAt = Instant.now();
+	}
+
 	private void requireTransition(OutboxStatus targetStatus) {
 		if (!OutboxStateMachine.canTransition(this.status, targetStatus)) {
 			throw new OutboxStateException(this.status, targetStatus);

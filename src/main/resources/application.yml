@@ -92,6 +92,7 @@ info:
 app:
   security:
     mode: ${SECURITY_MODE:OPEN}
+    ops-scope: ${SECURITY_OPS_SCOPE:payments:ops}
   messaging:
     exchange: payment.events
     dead-letter-exchange: payment.events.dlx
