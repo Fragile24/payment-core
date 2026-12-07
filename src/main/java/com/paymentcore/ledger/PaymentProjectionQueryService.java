@@ -3,6 +3,8 @@ package com.paymentcore.ledger;
 import com.paymentcore.common.api.InvalidQueryParameterException;
 import com.paymentcore.common.api.PageResponse;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.UUID;
 
@@ -17,10 +19,12 @@ public class PaymentProjectionQueryService {
 		this.projectionStore = projectionStore;
 	}
 
+	@Transactional(readOnly = true)
 	public PaymentProjectionStore.View get(UUID paymentId) {
 		return projectionStore.findById(paymentId).orElseThrow(() -> new NotFoundException(paymentId));
 	}
 
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public PageResponse<PaymentProjectionStore.View> search(PaymentProjectionFilter rawFilter, int page, int size) {
 		if (page < 0) {
 			throw new InvalidQueryParameterException("page", "Page index must be zero or greater.");

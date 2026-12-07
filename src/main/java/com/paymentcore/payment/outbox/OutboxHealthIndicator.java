@@ -14,8 +14,9 @@ import org.springframework.stereotype.Component;
  * exceed the configured threshold; pending rows are expected during a retry
  * window and are reported as detail, not as failure.</p>
  *
- * <p>The two counts are cheap indexed queries (the outbox table has an index on
- * {@code status}); they run only when the health endpoint is scraped.</p>
+ * <p>Both counts are fetched in a single round-trip via partial index-only scans
+ * on {@code PENDING} and {@code FAILED} rows; they run only when the health
+ * endpoint is scraped.</p>
  */
 @Component("outbox")
 public class OutboxHealthIndicator implements HealthIndicator {
@@ -31,8 +32,9 @@ public class OutboxHealthIndicator implements HealthIndicator {
 
 	@Override
 	public Health health() {
-		long pending = outboxEvents.countByStatus(OutboxStatus.PENDING);
-		long failed = outboxEvents.countByStatus(OutboxStatus.FAILED);
+		OutboxEventRepository.BacklogCounts backlog = outboxEvents.countBacklog();
+		long pending = backlog.getPending();
+		long failed = backlog.getFailed();
 		Health.Builder builder = failed > properties.failedHealthThreshold() ? Health.down() : Health.up();
 		return builder.withDetail("pending", pending)
 			.withDetail("failed", failed)

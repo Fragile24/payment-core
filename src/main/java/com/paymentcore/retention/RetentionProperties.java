@@ -16,10 +16,10 @@ public record RetentionProperties(boolean enabled, @Min(1000) long intervalMs, @
 		@NotNull Duration lockTtl, boolean dryRun) {
 
 	public RetentionProperties {
-		requirePositive(idempotencyKeyTtl, "app.retention.idempotency-key-ttl");
-		requirePositive(processedEventTtl, "app.retention.processed-event-ttl");
-		requirePositive(publishedOutboxTtl, "app.retention.published-outbox-ttl");
-		requirePositive(lockTtl, "app.retention.lock-ttl");
+		requireAtLeastOneMilli(idempotencyKeyTtl, "app.retention.idempotency-key-ttl");
+		requireAtLeastOneMilli(processedEventTtl, "app.retention.processed-event-ttl");
+		requireAtLeastOneMilli(publishedOutboxTtl, "app.retention.published-outbox-ttl");
+		requireAtLeastOneMilli(lockTtl, "app.retention.lock-ttl");
 	}
 
 	public Duration ttlFor(RetentionRunResult.Target target) {
@@ -30,9 +30,9 @@ public record RetentionProperties(boolean enabled, @Min(1000) long intervalMs, @
 		};
 	}
 
-	private static void requirePositive(Duration value, String name) {
-		if (value != null && (value.isZero() || value.isNegative())) {
-			throw new IllegalArgumentException(name + " must be positive");
+	private static void requireAtLeastOneMilli(Duration value, String name) {
+		if (value != null && value.toMillis() < 1) {
+			throw new IllegalArgumentException(name + " must be at least 1ms");
 		}
 	}
 

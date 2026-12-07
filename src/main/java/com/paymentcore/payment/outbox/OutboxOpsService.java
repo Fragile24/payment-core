@@ -5,13 +5,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.Timestamp;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -24,27 +24,31 @@ public class OutboxOpsService {
 
 	private final OutboxEventRepository outboxEvents;
 
+	private final JdbcTemplate jdbc;
+
 	private final ApplicationEventPublisher eventPublisher;
 
 	private final OutboxPublishMetrics metrics;
 
-	public OutboxOpsService(OutboxEventRepository outboxEvents, ApplicationEventPublisher eventPublisher,
-			OutboxPublishMetrics metrics) {
+	public OutboxOpsService(OutboxEventRepository outboxEvents, JdbcTemplate jdbc,
+			ApplicationEventPublisher eventPublisher, OutboxPublishMetrics metrics) {
 		this.outboxEvents = outboxEvents;
+		this.jdbc = jdbc;
 		this.eventPublisher = eventPublisher;
 		this.metrics = metrics;
 	}
 
 	@Transactional(readOnly = true)
 	public Page<EventResponse> list(OutboxStatus status, Pageable pageable) {
-		Page<OutboxEvent> page = status != null ? outboxEvents.findByStatusOrderByCreatedAtDesc(status, pageable)
-				: outboxEvents.findAllByOrderByCreatedAtDesc(pageable);
+		Page<OutboxEventRepository.EventSummary> page = status != null
+				? outboxEvents.findProjectedByStatusOrderByCreatedAtDesc(status, pageable)
+				: outboxEvents.findAllProjectedByOrderByCreatedAtDesc(pageable);
 		return page.map(EventResponse::from);
 	}
 
 	@Transactional(readOnly = true)
 	public EventResponse get(UUID outboxEventId) {
-		return outboxEvents.findById(outboxEventId)
+		return outboxEvents.findProjectedById(outboxEventId)
 			.map(EventResponse::from)
 			.orElseThrow(() -> new NotFoundException(outboxEventId));
 	}
@@ -67,17 +71,26 @@ public class OutboxOpsService {
 			throw new InvalidQueryParameterException("limit",
 					"Limit must be between 1 and " + MAX_BATCH_REPLAY_LIMIT + ".");
 		}
-		List<UUID> candidateIds = outboxEvents.findIdsByStatusOrderByCreatedAtAsc(OutboxStatus.FAILED,
-				PageRequest.of(0, limit));
-		List<UUID> replayedIds = new ArrayList<>();
-		for (UUID id : candidateIds) {
-			OutboxEvent event = outboxEvents.findByIdForUpdate(id).orElse(null);
-			if (event == null || !OutboxEvent.canReplay(event.getStatus())) {
-				continue;
-			}
-			event.replay();
-			eventPublisher.publishEvent(new OutboxPublisher.Created(event.getId()));
-			replayedIds.add(event.getId());
+		Timestamp jvmNow = Timestamp.from(Instant.now());
+		List<UUID> replayedIds = jdbc.queryForList("""
+				UPDATE outbox_events
+				SET status = 'PENDING',
+				    attempts = 0,
+				    last_error = NULL,
+				    next_attempt_at = LEAST(now(), ?),
+				    version = version + 1
+				WHERE id IN (
+				    SELECT id
+				    FROM outbox_events
+				    WHERE status = 'FAILED'
+				    ORDER BY created_at ASC
+				    LIMIT ?
+				    FOR UPDATE SKIP LOCKED
+				)
+				RETURNING id
+				""", UUID.class, jvmNow, limit);
+		for (UUID id : replayedIds) {
+			eventPublisher.publishEvent(new OutboxPublisher.Created(id));
 		}
 		metrics.recordReplayed("batch", replayedIds.size());
 		log.info("Batch replayed failed outbox events count={}", replayedIds.size());
@@ -89,6 +102,13 @@ public class OutboxOpsService {
 			Instant createdAt, Instant publishedAt, long version) {
 
 		public static EventResponse from(OutboxEvent event) {
+			return new EventResponse(event.getId(), event.getAggregateType(), event.getAggregateId(),
+					event.getEventType(), event.getExchange(), event.getRoutingKey(), event.getStatus(),
+					event.getAttempts(), event.getNextAttemptAt(), event.getLastError(), event.getCreatedAt(),
+					event.getPublishedAt(), event.getVersion());
+		}
+
+		public static EventResponse from(OutboxEventRepository.EventSummary event) {
 			return new EventResponse(event.getId(), event.getAggregateType(), event.getAggregateId(),
 					event.getEventType(), event.getExchange(), event.getRoutingKey(), event.getStatus(),
 					event.getAttempts(), event.getNextAttemptAt(), event.getLastError(), event.getCreatedAt(),

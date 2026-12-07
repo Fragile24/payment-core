@@ -3,11 +3,9 @@ package com.paymentcore.payment.outbox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -18,6 +16,8 @@ import java.util.UUID;
 @Component
 @ConditionalOnProperty(name = "app.outbox.enabled", havingValue = "true", matchIfMissing = true)
 public class OutboxScheduler {
+
+	private static final int BATCH_SIZE = 50;
 
 	private static final Logger log = LoggerFactory.getLogger(OutboxScheduler.class);
 
@@ -32,7 +32,7 @@ public class OutboxScheduler {
 
 	@Scheduled(fixedDelayString = "${app.outbox.poll-interval-ms}")
 	public void dispatchPending() {
-		List<UUID> due = outboxEvents.findDueIds(OutboxStatus.PENDING, Instant.now(), PageRequest.of(0, 50));
+		List<UUID> due = outboxEvents.findDueIds(BATCH_SIZE);
 		for (UUID outboxEventId : due) {
 			try {
 				outboxPublisher.publish(outboxEventId);

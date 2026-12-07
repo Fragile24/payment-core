@@ -23,12 +23,13 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Component;
 import org.springframework.stereotype.Repository;
-import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -43,18 +44,44 @@ import java.util.UUID;
 @Repository
 public class PaymentProjectionStore {
 
-	private static final String UPSERT = """
+	private static final String CLAIM_AND_APPLY = """
+			WITH claimed AS (
+			    INSERT INTO processed_events (event_id, consumer, processed_at)
+			    VALUES (?, ?, now())
+			    ON CONFLICT DO NOTHING
+			    RETURNING 1
+			),
+			upserted AS (
+			    INSERT INTO payment_projection (payment_id, status, amount, currency, version, updated_at)
+			    SELECT ?::uuid, ?::varchar, ?::numeric, ?::varchar, ?::bigint, now()
+			    FROM claimed
+			    ON CONFLICT (payment_id) DO UPDATE SET
+			        status = excluded.status,
+			        amount = excluded.amount,
+			        currency = excluded.currency,
+			        version = excluded.version,
+			        updated_at = now()
+			    WHERE payment_projection.version < excluded.version
+			)
+			SELECT EXISTS (SELECT 1 FROM claimed)
+			""";
+
+	private static final String BATCH_UPSERT = """
 			INSERT INTO payment_projection (payment_id, status, amount, currency, version, updated_at)
-			VALUES (?, ?, ?, ?, ?, now())
+			SELECT u.payment_id, u.status, u.amount, u.currency, u.version, now()
+			FROM unnest(?::uuid[], ?::varchar[], ?::numeric[], ?::varchar[], ?::bigint[])
+			    AS u(payment_id, status, amount, currency, version)
 			ON CONFLICT (payment_id) DO UPDATE SET
 			    status = excluded.status,
 			    amount = excluded.amount,
 			    currency = excluded.currency,
 			    version = excluded.version,
 			    updated_at = now()
+			WHERE payment_projection.status IS DISTINCT FROM excluded.status
+			   OR payment_projection.amount IS DISTINCT FROM excluded.amount
+			   OR payment_projection.currency IS DISTINCT FROM excluded.currency
+			   OR payment_projection.version IS DISTINCT FROM excluded.version
 			""";
-
-	private static final String APPLY = UPSERT + "WHERE payment_projection.version < excluded.version";
 
 	private static final RowMapper<View> VIEW_ROW_MAPPER = (rs, rowNum) -> new View(
 			rs.getObject("payment_id", UUID.class), rs.getString("status"), rs.getBigDecimal("amount"),
@@ -66,20 +93,38 @@ public class PaymentProjectionStore {
 		this.jdbc = jdbc;
 	}
 
-	public boolean claimEvent(UUID eventId, String consumer) {
-		return jdbc.update("""
-				INSERT INTO processed_events (event_id, consumer, processed_at)
-				VALUES (?, ?, now())
-				ON CONFLICT DO NOTHING
-				""", eventId, consumer) == 1;
+	public boolean claimAndApply(UUID eventId, String consumer, ProjectionRow row) {
+		return Boolean.TRUE.equals(jdbc.queryForObject(CLAIM_AND_APPLY, Boolean.class, eventId, consumer,
+				row.paymentId(), row.status(), row.amount(), row.currency(), row.version()));
 	}
 
-	public void apply(ProjectionRow row) {
-		jdbc.update(APPLY, row.paymentId(), row.status(), row.amount(), row.currency(), row.version());
-	}
-
-	public void overwrite(ProjectionRow row) {
-		jdbc.update(UPSERT, row.paymentId(), row.status(), row.amount(), row.currency(), row.version());
+	public int overwriteAll(List<ProjectionRow> rows) {
+		if (rows.isEmpty()) {
+			return 0;
+		}
+		int count = rows.size();
+		UUID[] paymentIds = new UUID[count];
+		String[] statuses = new String[count];
+		BigDecimal[] amounts = new BigDecimal[count];
+		String[] currencies = new String[count];
+		Long[] versions = new Long[count];
+		for (int i = 0; i < count; i++) {
+			ProjectionRow row = rows.get(i);
+			paymentIds[i] = row.paymentId();
+			statuses[i] = row.status();
+			amounts[i] = row.amount();
+			currencies[i] = row.currency();
+			versions[i] = row.version();
+		}
+		return jdbc.update((Connection conn) -> {
+			PreparedStatement ps = conn.prepareStatement(BATCH_UPSERT);
+			ps.setArray(1, conn.createArrayOf("uuid", paymentIds));
+			ps.setArray(2, conn.createArrayOf("varchar", statuses));
+			ps.setArray(3, conn.createArrayOf("numeric", amounts));
+			ps.setArray(4, conn.createArrayOf("varchar", currencies));
+			ps.setArray(5, conn.createArrayOf("int8", versions));
+			return ps;
+		});
 	}
 
 	public Optional<View> findById(UUID paymentId) {
@@ -118,19 +163,26 @@ public class PaymentProjectionStore {
 		}
 
 		String whereClause = predicates.isEmpty() ? "" : " WHERE " + String.join(" AND ", predicates);
-		long total = Objects.requireNonNullElse(
-				jdbc.queryForObject("SELECT count(*) FROM payment_projection" + whereClause, Long.class,
-						params.toArray()),
-				0L);
-
+		long offset = (long) page * size;
 		List<Object> pageParams = new ArrayList<>(params);
 		pageParams.add(size);
-		pageParams.add((long) page * size);
+		pageParams.add(offset);
 		List<View> rows = jdbc.query("""
 				SELECT payment_id, status, amount, currency, version, updated_at
 				FROM payment_projection
 				""" + whereClause + " ORDER BY updated_at DESC, payment_id DESC LIMIT ? OFFSET ?", VIEW_ROW_MAPPER,
 				pageParams.toArray());
+
+		long total;
+		if ((page == 0 && rows.size() < size) || (!rows.isEmpty() && rows.size() < size)) {
+			total = offset + rows.size();
+		}
+		else {
+			total = Objects.requireNonNullElse(
+					jdbc.queryForObject("SELECT count(*) FROM payment_projection" + whereClause, Long.class,
+							params.toArray()),
+					0L);
+		}
 		return PageResponse.of(rows, page, size, total);
 	}
 
@@ -180,16 +232,12 @@ public class PaymentProjectionStore {
 
 		private final PaymentProjectionStore store;
 
-		private final TransactionTemplate transactions;
-
 		private final JsonMapper jsonMapper;
 
 		private final MeterRegistry meterRegistry;
 
-		Listener(PaymentProjectionStore store, TransactionTemplate transactions, JsonMapper jsonMapper,
-				MeterRegistry meterRegistry) {
+		Listener(PaymentProjectionStore store, JsonMapper jsonMapper, MeterRegistry meterRegistry) {
 			this.store = store;
-			this.transactions = transactions;
 			this.jsonMapper = jsonMapper;
 			this.meterRegistry = meterRegistry;
 		}
@@ -209,7 +257,7 @@ public class PaymentProjectionStore {
 				String payload = new String(message.getBody(), StandardCharsets.UTF_8);
 				PaymentEventType type = eventType
 					.orElseThrow(() -> new IllegalArgumentException("Unsupported payment event type: " + wireName));
-				boolean processed = Boolean.TRUE.equals(transactions.execute((status) -> applyEvent(deliveryId, type, payload)));
+				boolean processed = applyEvent(deliveryId, type, payload);
 				meterRegistry
 					.counter(EVENTS_METRIC, "outcome", processed ? "processed" : "duplicate", "eventType", type.wireName())
 					.increment();
@@ -227,9 +275,6 @@ public class PaymentProjectionStore {
 		}
 
 		private boolean applyEvent(UUID deliveryId, PaymentEventType eventType, String payload) {
-			if (!store.claimEvent(deliveryId, CONSUMER_NAME)) {
-				return false;
-			}
 			ProjectionRow row = switch (eventType) {
 				case CREATED -> {
 					PaymentCreatedEvent e = read(payload, PaymentCreatedEvent.class);
@@ -240,8 +285,7 @@ public class PaymentProjectionStore {
 					yield new ProjectionRow(e.paymentId(), e.toStatus(), e.amount(), e.currency(), e.paymentVersion());
 				}
 			};
-			store.apply(row);
-			return true;
+			return store.claimAndApply(deliveryId, CONSUMER_NAME, row);
 		}
 
 		private <T> T read(String payload, Class<T> eventType) {

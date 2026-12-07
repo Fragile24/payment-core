@@ -16,8 +16,7 @@ class OutboxHealthIndicatorTest {
 
 	@Test
 	void reportsTheBacklogWithoutFailingWhilePendingRowsWaitForRetry() {
-		when(outboxEvents.countByStatus(OutboxStatus.PENDING)).thenReturn(12L);
-		when(outboxEvents.countByStatus(OutboxStatus.FAILED)).thenReturn(2L);
+		when(outboxEvents.countBacklog()).thenReturn(backlog(12L, 2L));
 
 		Health health = new OutboxHealthIndicator(outboxEvents, properties(100)).health();
 
@@ -27,13 +26,26 @@ class OutboxHealthIndicatorTest {
 
 	@Test
 	void goesDownWhenExhaustedEventsExceedTheThreshold() {
-		when(outboxEvents.countByStatus(OutboxStatus.PENDING)).thenReturn(0L);
-		when(outboxEvents.countByStatus(OutboxStatus.FAILED)).thenReturn(6L);
+		when(outboxEvents.countBacklog()).thenReturn(backlog(0L, 6L));
 
 		Health health = new OutboxHealthIndicator(outboxEvents, properties(5)).health();
 
 		assertThat(health.getStatus()).isEqualTo(Status.DOWN);
 		assertThat(health.getDetails()).containsEntry("failed", 6L);
+	}
+
+	private OutboxEventRepository.BacklogCounts backlog(long pending, long failed) {
+		return new OutboxEventRepository.BacklogCounts() {
+			@Override
+			public long getPending() {
+				return pending;
+			}
+
+			@Override
+			public long getFailed() {
+				return failed;
+			}
+		};
 	}
 
 	private OutboxProperties properties(long failedHealthThreshold) {

@@ -49,3 +49,5 @@ springdoc:
 app:
   security:
     mode: ${SECURITY_MODE:JWT}
+  reconciliation:
+    drift-grace-period: ${RECONCILIATION_DRIFT_GRACE_PERIOD:10s}

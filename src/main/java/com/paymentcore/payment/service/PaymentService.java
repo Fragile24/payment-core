@@ -20,6 +20,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.JacksonException;
@@ -110,29 +111,35 @@ public class PaymentService {
 		return payments.findAll(pageable).map(PaymentResponse::from);
 	}
 
-	@Transactional(readOnly = true)
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public List<PaymentResponse.Audit> getAuditTrail(UUID paymentId) {
-		if (!payments.existsById(paymentId)) {
+		List<PaymentResponse.Audit> entries = auditLogs.findAuditEntriesByPaymentId(paymentId);
+		if (entries.isEmpty() && !payments.existsById(paymentId)) {
 			throw new NotFoundException(paymentId);
 		}
-		return auditLogs.findByPaymentIdOrderByCreatedAtAsc(paymentId).stream().map(PaymentResponse.Audit::from).toList();
+		return entries;
 	}
 
 	private CreationResult createOrReplay(Normalized request) {
-		IdempotencyRecord existing = idempotencyRecords.findByIdempotencyKey(request.idempotencyKey()).orElse(null);
+		IdempotencyRecordRepository.ReplaySnapshot existing = idempotencyRecords
+			.findProjectedByIdempotencyKey(request.idempotencyKey())
+			.orElse(null);
 		if (existing != null) {
-			if (!existing.matches(request.requestHash())) {
+			if (!existing.getRequestHash().equals(request.requestHash())) {
 				throw new IdempotencyConflictException(request.idempotencyKey());
 			}
-			return new CreationResult(readSnapshot(existing), CreationOutcome.REPLAYED);
+			return new CreationResult(readSnapshot(request.idempotencyKey(), existing.getResponseBody()),
+					CreationOutcome.REPLAYED);
 		}
 
 		Payment payment = Payment.initiate(request.amount(), request.currency(), request.merchantReference(),
 				request.description());
+		// Flush parent payment row first so FK children (idempotency_keys, payment_audit_logs)
+		// cannot violate foreign keys even if Hibernate insert reordering is enabled.
 		payments.saveAndFlush(payment);
 
 		PaymentResponse response = PaymentResponse.from(payment);
-		idempotencyRecords.saveAndFlush(IdempotencyRecord.completed(request.idempotencyKey(), request.requestHash(),
+		idempotencyRecords.save(IdempotencyRecord.completed(request.idempotencyKey(), request.requestHash(),
 				payment.getId(), writeSnapshot(response)));
 		writeTrail(PaymentAuditLog.record(payment.getId(), PaymentAuditLog.EventType.PAYMENT_CREATED, null,
 				payment.getStatus(), "Payment initiated via API"),
@@ -168,13 +175,13 @@ public class PaymentService {
 		}
 	}
 
-	private PaymentResponse readSnapshot(IdempotencyRecord record) {
+	private PaymentResponse readSnapshot(String idempotencyKey, String responseBody) {
 		try {
-			return jsonMapper.readValue(record.getResponseBody(), PaymentResponse.class);
+			return jsonMapper.readValue(responseBody, PaymentResponse.class);
 		}
 		catch (JacksonException ex) {
 			throw new IllegalStateException(
-					"Could not deserialize idempotent payment response for key " + record.getIdempotencyKey(), ex);
+					"Could not deserialize idempotent payment response for key " + idempotencyKey, ex);
 		}
 	}
 

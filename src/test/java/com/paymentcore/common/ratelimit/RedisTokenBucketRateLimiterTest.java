@@ -13,6 +13,7 @@ import java.time.Duration;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
@@ -69,6 +70,14 @@ class RedisTokenBucketRateLimiterTest {
 		Decision decision = limiter.tryConsume("ip:127.0.0.1");
 
 		assertThat(decision.outcome()).isEqualTo(Outcome.FAIL_CLOSED);
+	}
+
+	@Test
+	void rejectsSubMillisecondRefillPeriodThatWouldTruncateToZeroInLua() {
+		assertThatThrownBy(() -> new RateLimitProperties(true, 10, 10, Duration.ofNanos(500_000),
+				FailureMode.FAIL_CLOSED, "rl:"))
+			.isInstanceOf(IllegalArgumentException.class)
+			.hasMessageContaining("at least 1ms");
 	}
 
 }

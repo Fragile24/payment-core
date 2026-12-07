@@ -19,20 +19,64 @@ public interface OutboxEventRepository extends JpaRepository<OutboxEvent, UUID> 
 	@Query("select e from OutboxEvent e where e.id = :outboxEventId")
 	Optional<OutboxEvent> findByIdForUpdate(@Param("outboxEventId") UUID outboxEventId);
 
-	@Query("""
-			select e.id from OutboxEvent e
-			where e.status = :status and e.nextAttemptAt <= :now
-			order by e.createdAt
-			""")
-	List<UUID> findDueIds(@Param("status") OutboxStatus status, @Param("now") Instant now, Pageable pageable);
+	@Query(value = """
+			SELECT id FROM outbox_events
+			WHERE status = 'PENDING' AND COALESCE(next_attempt_at, created_at) <= now()
+			ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC
+			LIMIT :limit
+			FOR UPDATE SKIP LOCKED
+			""", nativeQuery = true)
+	List<UUID> findDueIds(@Param("limit") int limit);
 
-	long countByStatus(OutboxStatus status);
+	@Query(value = """
+			SELECT
+				(SELECT count(*) FROM outbox_events WHERE status = 'PENDING') AS pending,
+				(SELECT count(*) FROM outbox_events WHERE status = 'FAILED') AS failed
+			""", nativeQuery = true)
+	BacklogCounts countBacklog();
 
-	Page<OutboxEvent> findByStatusOrderByCreatedAtDesc(OutboxStatus status, Pageable pageable);
+	Optional<EventSummary> findProjectedById(UUID id);
 
-	Page<OutboxEvent> findAllByOrderByCreatedAtDesc(Pageable pageable);
+	Page<EventSummary> findProjectedByStatusOrderByCreatedAtDesc(OutboxStatus status, Pageable pageable);
 
-	@Query("select e.id from OutboxEvent e where e.status = :status order by e.createdAt asc")
-	List<UUID> findIdsByStatusOrderByCreatedAtAsc(@Param("status") OutboxStatus status, Pageable pageable);
+	Page<EventSummary> findAllProjectedByOrderByCreatedAtDesc(Pageable pageable);
+
+	interface BacklogCounts {
+
+		long getPending();
+
+		long getFailed();
+
+	}
+
+	interface EventSummary {
+
+		UUID getId();
+
+		String getAggregateType();
+
+		UUID getAggregateId();
+
+		String getEventType();
+
+		String getExchange();
+
+		String getRoutingKey();
+
+		OutboxStatus getStatus();
+
+		int getAttempts();
+
+		Instant getNextAttemptAt();
+
+		String getLastError();
+
+		Instant getCreatedAt();
+
+		Instant getPublishedAt();
+
+		long getVersion();
+
+	}
 
 }

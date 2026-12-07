@@ -11,20 +11,22 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
-import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -57,11 +59,11 @@ public class ReconciliationService {
 
 	private final JdbcTemplate jdbc;
 
-	private final NamedParameterJdbcTemplate namedJdbc;
-
 	private final PaymentProjectionStore projection;
 
 	private final TransactionTemplate transactions;
+
+	private final TransactionTemplate repeatableReadTransactions;
 
 	private final TransactionTemplate requiresNewTransactions;
 
@@ -75,9 +77,11 @@ public class ReconciliationService {
 			PlatformTransactionManager transactionManager, DatabaseJobLock jobLock,
 			ReconciliationProperties properties, MeterRegistry meterRegistry) {
 		this.jdbc = jdbc;
-		this.namedJdbc = new NamedParameterJdbcTemplate(jdbc);
 		this.projection = projection;
 		this.transactions = new TransactionTemplate(transactionManager);
+		this.repeatableReadTransactions = new TransactionTemplate(transactionManager);
+		this.repeatableReadTransactions.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+		this.repeatableReadTransactions.setReadOnly(true);
 		this.requiresNewTransactions = new TransactionTemplate(transactionManager);
 		this.requiresNewTransactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
 		this.jobLock = jobLock;
@@ -94,10 +98,10 @@ public class ReconciliationService {
 		if (result.outcome() == ReconciliationOutcome.SKIPPED) {
 			throw new LeaseHeldException();
 		}
-		RunView run = findRunById(result.runId()).orElseThrow(() -> new RunNotFoundException(result.runId()));
-		return new TriggerResponse(result.outcome(), run);
+		return new TriggerResponse(result.outcome(), result.run());
 	}
 
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public PageResponse<RunView> listRuns(int page, int size) {
 		if (page < 0) {
 			throw new InvalidQueryParameterException("page", "Page index must be zero or greater.");
@@ -105,16 +109,24 @@ public class ReconciliationService {
 		if (size < 1 || size > MAX_PAGE_SIZE) {
 			throw new InvalidQueryParameterException("size", "Page size must be between 1 and " + MAX_PAGE_SIZE + ".");
 		}
-		long total = Objects.requireNonNullElse(
-				jdbc.queryForObject("SELECT count(*) FROM reconciliation_runs", Long.class), 0L);
+		long offset = (long) page * size;
 		List<RunView> rows = jdbc.query("""
 				SELECT id, started_at, finished_at, status, payments_checked, mismatches, repaired,
 				       orphan_projections, outbox_pending, outbox_stuck, outbox_failed, error
 				FROM reconciliation_runs ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?
-				""", RUN_ROW_MAPPER, size, (long) page * size);
+				""", RUN_ROW_MAPPER, size, offset);
+		long total;
+		if ((page == 0 && rows.size() < size) || (!rows.isEmpty() && rows.size() < size)) {
+			total = offset + rows.size();
+		}
+		else {
+			total = Objects.requireNonNullElse(
+					jdbc.queryForObject("SELECT count(*) FROM reconciliation_runs", Long.class), 0L);
+		}
 		return PageResponse.of(rows, page, size, total);
 	}
 
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public RunDetail getRun(UUID runId) {
 		RunView run = findRunById(runId).orElseThrow(() -> new RunNotFoundException(runId));
 		List<FindingView> findings = jdbc.query("""
@@ -126,7 +138,7 @@ public class ReconciliationService {
 
 	private ExecutionResult reconcileInternal() {
 		String owner = UUID.randomUUID().toString();
-		if (!jobLock.tryAcquire(JOB_NAME, owner, Instant.now().plus(properties.lockTtl()))) {
+		if (!jobLock.tryAcquire(JOB_NAME, owner, properties.lockTtl())) {
 			meterRegistry.counter("reconciliation.runs", "result", "skipped").increment();
 			log.info("Reconciliation skipped: another instance holds job={}", JOB_NAME);
 			return new ExecutionResult(ReconciliationOutcome.SKIPPED, null);
@@ -136,14 +148,14 @@ public class ReconciliationService {
 		long startedAt = System.nanoTime();
 		try {
 			Summary summary = sweep();
-			completeRun(runId, summary);
+			RunView completedRun = completeRun(runId, summary);
 			Duration duration = Duration.ofNanos(System.nanoTime() - startedAt);
 			recordCompletedMetrics(summary, duration);
 			log.info("Reconciliation completed runId={} duration={} checked={} mismatches={} repaired={} orphans={} "
 					+ "outboxPending={} outboxStuck={} outboxFailed={}", runId, duration, summary.paymentsChecked(),
 					summary.mismatches(), summary.repaired(), summary.orphanProjections(), summary.outboxPending(),
 					summary.outboxStuck(), summary.outboxFailed());
-			return new ExecutionResult(ReconciliationOutcome.COMPLETED, runId);
+			return new ExecutionResult(ReconciliationOutcome.COMPLETED, completedRun);
 		}
 		catch (RuntimeException ex) {
 			failRun(runId, ex);
@@ -155,7 +167,10 @@ public class ReconciliationService {
 		}
 		finally {
 			try {
-				jobLock.release(JOB_NAME, owner);
+				if (!jobLock.release(JOB_NAME, owner)) {
+					meterRegistry.counter("reconciliation.lease.expired").increment();
+					log.warn("Reconciliation lease expired before completion job={} owner={}", JOB_NAME, owner);
+				}
 			}
 			catch (RuntimeException ex) {
 				log.warn("Could not release reconciliation lease owner={}", owner, ex);
@@ -164,44 +179,85 @@ public class ReconciliationService {
 	}
 
 	private Summary sweep() {
-		long paymentsChecked = jdbc.queryForObject("SELECT count(*) FROM payments", Long.class);
-		List<ProjectionMismatch> mismatches = findProjectionMismatches(properties.batchSize());
-		long repaired = repairProjections(mismatches.stream().map(ProjectionMismatch::paymentId).toList());
-		List<UUID> orphans = jdbc.queryForList("""
-				SELECT pp.payment_id FROM payment_projection pp
-				WHERE NOT EXISTS (SELECT 1 FROM payments p WHERE p.id = pp.payment_id)
-				ORDER BY pp.payment_id LIMIT ?
-				""", UUID.class, properties.batchSize());
+		// Inspect mismatches, orphans, and counts on one REPEATABLE READ snapshot so
+		// all sweep metrics agree on the exact same database state.
+		SweepSnapshot snapshot = repeatableReadTransactions.execute((status) -> {
+			List<ProjectionMismatch> mismatches = findProjectionMismatches(properties.batchSize());
+			List<UUID> orphans = jdbc.queryForList("""
+					SELECT pp.payment_id FROM payment_projection pp
+					WHERE NOT EXISTS (SELECT 1 FROM payments p WHERE p.id = pp.payment_id)
+					ORDER BY pp.payment_id LIMIT ?
+					""", UUID.class, properties.batchSize());
+			SweepCounts counts = fetchSweepCounts(properties.outboxStuckAfter());
+			return new SweepSnapshot(mismatches, orphans, counts);
+		});
 
-		long outboxPending = jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE status = 'PENDING'",
-				Long.class);
-		long outboxStuck = jdbc.queryForObject(
-				"SELECT count(*) FROM outbox_events WHERE status = 'PENDING' AND created_at < ?", Long.class,
-				Timestamp.from(Instant.now().minus(properties.outboxStuckAfter())));
-		long outboxFailed = jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE status = 'FAILED'",
-				Long.class);
+		long repaired = repairProjections(snapshot.mismatches().stream().map(ProjectionMismatch::paymentId).toList());
 
 		List<Finding> findings = new ArrayList<>();
-		mismatches.forEach((m) -> findings
-			.add(new Finding(m.type(), m.paymentId(), m.expectedStatus(), m.actualStatus(), m.details())));
-		for (UUID paymentId : orphans) {
+		snapshot.mismatches()
+			.forEach((m) -> findings
+				.add(new Finding(m.type(), m.paymentId(), m.expectedStatus(), m.actualStatus(), m.details())));
+		for (UUID paymentId : snapshot.orphans()) {
 			findings.add(new Finding(ReconciliationFindingType.ORPHAN_PROJECTION, paymentId, null, null,
 					"Projection row has no matching payment"));
 		}
-		if (outboxStuck > 0) {
+		if (snapshot.counts().outboxStuck() > 0) {
 			findings.add(new Finding(ReconciliationFindingType.OUTBOX_PENDING_STUCK, null, null, null,
-					outboxStuck + " events have been pending for longer than " + properties.outboxStuckAfter()));
+					snapshot.counts().outboxStuck() + " events have been pending for longer than "
+							+ properties.outboxStuckAfter()));
 		}
-		if (outboxFailed > 0) {
+		if (snapshot.counts().outboxFailed() > 0) {
 			findings.add(new Finding(ReconciliationFindingType.OUTBOX_FAILED, null, null, null,
-					outboxFailed + " events exhausted their retry budget"));
+					snapshot.counts().outboxFailed() + " events exhausted their retry budget"));
 		}
 
-		return new Summary(paymentsChecked, mismatches.size(), repaired, orphans.size(), outboxPending, outboxStuck,
-				outboxFailed, findings);
+		return new Summary(snapshot.counts().paymentsChecked(), snapshot.mismatches().size(), repaired,
+				snapshot.counts().orphanProjections(), snapshot.counts().outboxPending(),
+				snapshot.counts().outboxStuck(), snapshot.counts().outboxFailed(), findings);
+	}
+
+	private SweepCounts fetchSweepCounts(Duration outboxStuckAfter) {
+		return jdbc.queryForObject("""
+				SELECT
+				    (SELECT count(*) FROM payments) AS payments_checked,
+				    (SELECT count(*) FROM payment_projection pp
+				     WHERE NOT EXISTS (SELECT 1 FROM payments p WHERE p.id = pp.payment_id)) AS orphan_projections,
+				    (SELECT count(*) FROM outbox_events WHERE status = 'PENDING') AS outbox_pending,
+				    (SELECT count(*) FROM outbox_events
+				     WHERE status = 'PENDING' AND created_at < now() - (? * INTERVAL '1 millisecond')) AS outbox_stuck,
+				    (SELECT count(*) FROM outbox_events WHERE status = 'FAILED') AS outbox_failed
+				""", (rs, rowNum) -> new SweepCounts(rs.getLong("payments_checked"), rs.getLong("orphan_projections"),
+				rs.getLong("outbox_pending"), rs.getLong("outbox_stuck"), rs.getLong("outbox_failed")),
+				outboxStuckAfter.toMillis());
 	}
 
 	private List<ProjectionMismatch> findProjectionMismatches(int limit) {
+		long graceMillis = properties.driftGracePeriod().toMillis();
+		RowMapper<ProjectionMismatch> mapper = (rs, rowNum) -> {
+			ProjectionRow expected = new ProjectionRow(rs.getObject("id", UUID.class), rs.getString("expected_status"),
+					rs.getBigDecimal("expected_amount"), rs.getString("expected_currency"),
+					rs.getLong("expected_version"));
+			String actualStatus = rs.getString("actual_status");
+			ProjectionRow actual = actualStatus == null ? null
+					: new ProjectionRow(expected.paymentId(), actualStatus, rs.getBigDecimal("actual_amount"),
+							rs.getString("actual_currency"), rs.getLong("actual_version"));
+			return new ProjectionMismatch(expected, actual);
+		};
+		if (graceMillis > 0) {
+			return jdbc.query("""
+					SELECT p.id, p.status AS expected_status, p.amount AS expected_amount,
+					       p.currency AS expected_currency, p.version AS expected_version,
+					       pp.status AS actual_status, pp.amount AS actual_amount,
+					       pp.currency AS actual_currency, pp.version AS actual_version
+					FROM payments p
+					LEFT JOIN payment_projection pp ON pp.payment_id = p.id
+					WHERE p.updated_at <= now() - (? * INTERVAL '1 millisecond')
+					  AND (pp.payment_id IS NULL OR pp.status <> p.status OR pp.version <> p.version
+					       OR pp.amount <> p.amount OR pp.currency <> p.currency)
+					ORDER BY p.created_at LIMIT ?
+					""", mapper, graceMillis, limit);
+		}
 		return jdbc.query("""
 				SELECT p.id, p.status AS expected_status, p.amount AS expected_amount,
 				       p.currency AS expected_currency, p.version AS expected_version,
@@ -212,30 +268,30 @@ public class ReconciliationService {
 				WHERE pp.payment_id IS NULL OR pp.status <> p.status OR pp.version <> p.version
 				   OR pp.amount <> p.amount OR pp.currency <> p.currency
 				ORDER BY p.created_at LIMIT ?
-				""", (rs, rowNum) -> {
-			ProjectionRow expected = new ProjectionRow(rs.getObject("id", UUID.class), rs.getString("expected_status"),
-					rs.getBigDecimal("expected_amount"), rs.getString("expected_currency"),
-					rs.getLong("expected_version"));
-			String actualStatus = rs.getString("actual_status");
-			ProjectionRow actual = actualStatus == null ? null
-					: new ProjectionRow(expected.paymentId(), actualStatus, rs.getBigDecimal("actual_amount"),
-							rs.getString("actual_currency"), rs.getLong("actual_version"));
-			return new ProjectionMismatch(expected, actual);
-		}, limit);
+				""", mapper, limit);
 	}
 
-	private long repairProjections(List<UUID> paymentIds) {
+	long repairProjections(List<UUID> paymentIds) {
 		if (paymentIds.isEmpty()) {
 			return 0;
 		}
 		Long repaired = transactions.execute((status) -> {
-			List<ProjectionRow> rows = namedJdbc.query(
-					"SELECT id, status, amount, currency, version FROM payments WHERE id IN (:paymentIds)",
-					Map.of("paymentIds", paymentIds),
-					(rs, rowNum) -> new ProjectionRow(rs.getObject("id", UUID.class), rs.getString("status"),
-							rs.getBigDecimal("amount"), rs.getString("currency"), rs.getLong("version")));
-			rows.forEach(projection::overwrite);
-			return (long) rows.size();
+			// Acquire FOR SHARE in canonical ID order so concurrent PaymentService transitions
+			// (FOR UPDATE) serialize against repair and cannot have a newer committed state
+			// overwritten by a stale snapshot.
+			List<ProjectionRow> rows = jdbc.query((Connection conn) -> {
+				PreparedStatement ps = conn.prepareStatement("""
+						SELECT id, status, amount, currency, version
+						FROM payments
+						WHERE id = ANY(?)
+						ORDER BY id
+						FOR SHARE
+						""");
+				ps.setArray(1, conn.createArrayOf("uuid", paymentIds.toArray(UUID[]::new)));
+				return ps;
+			}, (rs, rowNum) -> new ProjectionRow(rs.getObject("id", UUID.class), rs.getString("status"),
+					rs.getBigDecimal("amount"), rs.getString("currency"), rs.getLong("version")));
+			return (long) projection.overwriteAll(rows);
 		});
 		return repaired != null ? repaired : 0L;
 	}
@@ -248,24 +304,56 @@ public class ReconciliationService {
 		});
 	}
 
-	private void completeRun(UUID runId, Summary summary) {
-		requiresNewTransactions.executeWithoutResult((status) -> {
-			jdbc.update("""
+	private RunView completeRun(UUID runId, Summary summary) {
+		return requiresNewTransactions.execute((status) -> {
+			RunView completedRun = jdbc.queryForObject("""
 					UPDATE reconciliation_runs
 					SET finished_at = now(), status = 'COMPLETED', payments_checked = ?, mismatches = ?,
 					    repaired = ?, orphan_projections = ?, outbox_pending = ?, outbox_stuck = ?, outbox_failed = ?
 					WHERE id = ?
-					""", summary.paymentsChecked(), summary.mismatches(), summary.repaired(),
+					RETURNING id, started_at, finished_at, status, payments_checked, mismatches, repaired,
+					          orphan_projections, outbox_pending, outbox_stuck, outbox_failed, error
+					""", RUN_ROW_MAPPER, summary.paymentsChecked(), summary.mismatches(), summary.repaired(),
 					summary.orphanProjections(), summary.outboxPending(), summary.outboxStuck(), summary.outboxFailed(),
 					runId);
-			for (Finding finding : summary.findings()) {
-				jdbc.update("""
-						INSERT INTO reconciliation_findings
-						    (id, run_id, type, payment_id, expected_status, actual_status, details, created_at)
-						VALUES (?, ?, ?, ?, ?, ?, ?, now())
-						""", UUID.randomUUID(), runId, finding.type().name(), finding.paymentId(),
-						finding.expectedStatus(), finding.actualStatus(), finding.details());
-			}
+			insertFindingsBatch(runId, summary.findings());
+			return completedRun;
+		});
+	}
+
+	private void insertFindingsBatch(UUID runId, List<Finding> findings) {
+		if (findings.isEmpty()) {
+			return;
+		}
+		int count = findings.size();
+		String[] types = new String[count];
+		UUID[] paymentIds = new UUID[count];
+		String[] expectedStatuses = new String[count];
+		String[] actualStatuses = new String[count];
+		String[] details = new String[count];
+		for (int i = 0; i < count; i++) {
+			Finding finding = findings.get(i);
+			types[i] = finding.type().name();
+			paymentIds[i] = finding.paymentId();
+			expectedStatuses[i] = finding.expectedStatus();
+			actualStatuses[i] = finding.actualStatus();
+			details[i] = finding.details();
+		}
+		jdbc.update((Connection conn) -> {
+			PreparedStatement ps = conn.prepareStatement("""
+					INSERT INTO reconciliation_findings
+					    (id, run_id, type, payment_id, expected_status, actual_status, details, created_at)
+					SELECT gen_random_uuid(), ?, f.type, f.payment_id, f.expected_status, f.actual_status, f.details, now()
+					FROM unnest(?::varchar[], ?::uuid[], ?::varchar[], ?::varchar[], ?::text[])
+					    AS f(type, payment_id, expected_status, actual_status, details)
+					""");
+			ps.setObject(1, runId);
+			ps.setArray(2, conn.createArrayOf("varchar", types));
+			ps.setArray(3, conn.createArrayOf("uuid", paymentIds));
+			ps.setArray(4, conn.createArrayOf("varchar", expectedStatuses));
+			ps.setArray(5, conn.createArrayOf("varchar", actualStatuses));
+			ps.setArray(6, conn.createArrayOf("text", details));
+			return ps;
 		});
 	}
 
@@ -330,11 +418,18 @@ public class ReconciliationService {
 			String details) {
 	}
 
+	private record SweepCounts(long paymentsChecked, long orphanProjections, long outboxPending, long outboxStuck,
+			long outboxFailed) {
+	}
+
+	private record SweepSnapshot(List<ProjectionMismatch> mismatches, List<UUID> orphans, SweepCounts counts) {
+	}
+
 	private record Summary(long paymentsChecked, long mismatches, long repaired, long orphanProjections,
 			long outboxPending, long outboxStuck, long outboxFailed, List<Finding> findings) {
 	}
 
-	private record ExecutionResult(ReconciliationOutcome outcome, UUID runId) {
+	private record ExecutionResult(ReconciliationOutcome outcome, RunView run) {
 	}
 
 	@Component

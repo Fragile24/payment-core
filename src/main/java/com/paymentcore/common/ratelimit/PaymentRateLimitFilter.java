@@ -51,8 +51,13 @@ public class PaymentRateLimitFilter extends OncePerRequestFilter {
 
 	@Override
 	protected boolean shouldNotFilter(HttpServletRequest request) {
-		String uri = request.getRequestURI();
-		return !PAYMENTS_PATH.equals(uri) && !uri.startsWith(PAYMENTS_PREFIX);
+		String path = request.getRequestURI();
+		String contextPath = request.getContextPath();
+		if (contextPath != null && !contextPath.isEmpty() && !"/".equals(contextPath) && path != null
+				&& (path.equals(contextPath) || path.startsWith(contextPath + "/"))) {
+			path = path.substring(contextPath.length());
+		}
+		return path == null || (!PAYMENTS_PATH.equals(path) && !path.startsWith(PAYMENTS_PREFIX));
 	}
 
 	@Override

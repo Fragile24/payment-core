@@ -3,17 +3,17 @@ package com.paymentcore.common.scheduling;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
-import java.sql.Timestamp;
-import java.time.Instant;
+import java.time.Duration;
 
 /**
  * A lease stored in {@code scheduled_job_lock}, the same idea as ShedLock
  * without an extra dependency.
  *
- * <p>{@code UPDATE ... WHERE locked_until < now()} is atomic in PostgreSQL, so
- * when several instances fire the same schedule, exactly one gets the lease. If
- * that instance crashes, the lease expires after the configured lock TTL and the
- * next tick takes over; no manual cleanup is required.</p>
+ * <p>A single {@code INSERT ... ON CONFLICT (job_name) DO UPDATE ... WHERE
+ * locked_until <= now()} is atomic in PostgreSQL and evaluates both lease
+ * expiration and the new lease deadline against PostgreSQL's own {@code now()}
+ * clock, eliminating JVM-vs-database clock skew. If the lease holder crashes,
+ * the lease expires after {@code lockTtl} and the next tick takes over.</p>
  */
 @Repository
 public class DatabaseJobLock {
@@ -24,27 +24,27 @@ public class DatabaseJobLock {
 		this.jdbc = jdbc;
 	}
 
-	public boolean tryAcquire(String jobName, String owner, Instant lockedUntil) {
-		// Make the job self-registering so new scheduled jobs do not require a
-		// seed migration just to acquire a lease.
-		jdbc.update("""
-				INSERT INTO scheduled_job_lock (job_name, locked_until, locked_by)
-				VALUES (?, now() - INTERVAL '1 day', 'bootstrap')
-				ON CONFLICT DO NOTHING
-				""", jobName);
+	public boolean tryAcquire(String jobName, String owner, Duration lockTtl) {
+		if (lockTtl == null || lockTtl.toMillis() < 1) {
+			throw new IllegalArgumentException("lockTtl must be at least 1ms");
+		}
+		long ttlMillis = lockTtl.toMillis();
 		return jdbc.update("""
-				UPDATE scheduled_job_lock
-				SET locked_until = ?, locked_by = ?
-				WHERE job_name = ? AND locked_until < now()
-				""", Timestamp.from(lockedUntil), owner, jobName) == 1;
+				INSERT INTO scheduled_job_lock (job_name, locked_until, locked_by)
+				VALUES (?, now() + (? * INTERVAL '1 millisecond'), ?)
+				ON CONFLICT (job_name) DO UPDATE
+				SET locked_until = EXCLUDED.locked_until,
+				    locked_by = EXCLUDED.locked_by
+				WHERE scheduled_job_lock.locked_until <= now()
+				""", jobName, ttlMillis, owner) == 1;
 	}
 
-	public void release(String jobName, String owner) {
-		jdbc.update("""
+	public boolean release(String jobName, String owner) {
+		return jdbc.update("""
 				UPDATE scheduled_job_lock
 				SET locked_until = now()
 				WHERE job_name = ? AND locked_by = ?
-				""", jobName, owner);
+				""", jobName, owner) == 1;
 	}
 
 }

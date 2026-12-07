@@ -8,6 +8,14 @@ import java.util.UUID;
 
 public interface IdempotencyRecordRepository extends JpaRepository<IdempotencyRecord, UUID> {
 
-	Optional<IdempotencyRecord> findByIdempotencyKey(String idempotencyKey);
+	Optional<ReplaySnapshot> findProjectedByIdempotencyKey(String idempotencyKey);
+
+	interface ReplaySnapshot {
+
+		String getRequestHash();
+
+		String getResponseBody();
+
+	}
 
 }

@@ -14,8 +14,8 @@ public record RateLimitProperties(boolean enabled, @Min(1) int capacity, @Min(1)
 		@NotNull Duration refillPeriod, @NotNull FailureMode failureMode, @NotBlank String keyPrefix) {
 
 	public RateLimitProperties {
-		if (refillPeriod != null && (refillPeriod.isZero() || refillPeriod.isNegative())) {
-			throw new IllegalArgumentException("app.rate-limit.refill-period must be positive");
+		if (refillPeriod != null && refillPeriod.toMillis() < 1) {
+			throw new IllegalArgumentException("app.rate-limit.refill-period must be at least 1ms");
 		}
 	}
 

@@ -141,26 +141,33 @@ public class DlqOpsService {
 					break;
 				}
 				long deliveryTag = response.getEnvelope().getDeliveryTag();
-				AMQP.BasicProperties props = response.getProps();
-				Map<String, Object> headers = props != null && props.getHeaders() != null ? props.getHeaders()
-						: Map.of();
-
-				TargetRoute route = resolveTargetRoute(dlq, headers, target);
-				int nextRedriveCount = parseInt(headers.get(HEADER_REDRIVE_COUNT), 0) + 1;
-				String messageId = props != null ? props.getMessageId() : null;
-				String eventType = asString(headers.get(PaymentEventHeaders.EVENT_TYPE));
-				RedrivenMessageView view = new RedrivenMessageView(messageId, eventType, route.exchange(),
-						route.routingKey(), nextRedriveCount);
-
 				if (dryRun) {
 					lastDryRunDeliveryTag = deliveryTag;
-					results.add(view);
+					AMQP.BasicProperties props = response.getProps();
+					Map<String, Object> headers = props != null && props.getHeaders() != null ? props.getHeaders()
+							: Map.of();
+					TargetRoute route = resolveTargetRoute(dlq, headers, target);
+					int nextRedriveCount = parseInt(headers.get(HEADER_REDRIVE_COUNT), 0) + 1;
+					String messageId = props != null ? props.getMessageId() : null;
+					String eventType = asString(headers.get(PaymentEventHeaders.EVENT_TYPE));
+					results.add(new RedrivenMessageView(messageId, eventType, route.exchange(), route.routingKey(),
+							nextRedriveCount));
 					continue;
 				}
 
-				Message redriveMessage = buildRedriveMessage(response.getBody(), props, dlq.queueName(),
-						nextRedriveCount);
 				try {
+					AMQP.BasicProperties props = response.getProps();
+					Map<String, Object> headers = props != null && props.getHeaders() != null ? props.getHeaders()
+							: Map.of();
+					TargetRoute route = resolveTargetRoute(dlq, headers, target);
+					int nextRedriveCount = parseInt(headers.get(HEADER_REDRIVE_COUNT), 0) + 1;
+					String messageId = props != null ? props.getMessageId() : null;
+					String eventType = asString(headers.get(PaymentEventHeaders.EVENT_TYPE));
+					RedrivenMessageView view = new RedrivenMessageView(messageId, eventType, route.exchange(),
+							route.routingKey(), nextRedriveCount);
+
+					Message redriveMessage = buildRedriveMessage(response.getBody(), props, dlq.queueName(),
+							nextRedriveCount);
 					publishConfirmed(route.exchange(), route.routingKey(), redriveMessage, dlq.queueName());
 					channel.basicAck(deliveryTag, false);
 					results.add(view);
@@ -168,6 +175,15 @@ public class DlqOpsService {
 				catch (RuntimeException ex) {
 					channel.basicNack(deliveryTag, false, true);
 					recordRedriveMetric(dlq.queueName(), "failed", 1);
+					throw ex;
+				}
+				catch (IOException ex) {
+					try {
+						channel.basicNack(deliveryTag, false, true);
+					}
+					catch (IOException suppressed) {
+						ex.addSuppressed(suppressed);
+					}
 					throw ex;
 				}
 			}

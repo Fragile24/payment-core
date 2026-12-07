@@ -43,6 +43,23 @@ class PaymentRateLimitFilterTest {
 	}
 
 	@Test
+	void enforcesRateLimitWhenDeployedUnderNonEmptyContextPath() throws Exception {
+		when(rateLimiter.tryConsume("ip:10.0.0.5")).thenReturn(Decision.rejected(10, 3));
+
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/pay/api/v1/payments");
+		request.setContextPath("/pay");
+		request.setRemoteAddr("10.0.0.5");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		FilterChain chain = mock(FilterChain.class);
+
+		filter.doFilter(request, response, chain);
+
+		assertThat(response.getStatus()).isEqualTo(429);
+		verify(rateLimiter).tryConsume("ip:10.0.0.5");
+		verifyNoInteractions(chain);
+	}
+
+	@Test
 	void returnsServiceUnavailableProblemWhenFailClosed() throws Exception {
 		when(rateLimiter.tryConsume("ip:10.0.0.1")).thenReturn(Decision.failClosed(10));
 

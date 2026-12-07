@@ -5,13 +5,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
-import org.springframework.core.env.Profiles;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
+
+import java.util.Locale;
 
 @Configuration
 @EnableWebSecurity
@@ -27,8 +28,23 @@ public class SecurityConfiguration {
 	private final SecurityProperties properties;
 
 	public SecurityConfiguration(SecurityProperties properties, Environment environment) {
-		validateMode(properties.mode(), environment.acceptsProfiles(Profiles.of("prod")));
+		validateMode(properties.mode(), isProductionProfile(environment));
 		this.properties = properties;
+	}
+
+	public static boolean isProductionProfile(Environment environment) {
+		for (String rawProfile : environment.getActiveProfiles()) {
+			if (rawProfile == null) {
+				continue;
+			}
+			String normalized = rawProfile.trim().toLowerCase(Locale.ROOT);
+			if ("prod".equals(normalized) || "production".equals(normalized) || "live".equals(normalized)
+					|| normalized.startsWith("prod-") || normalized.startsWith("prod_")
+					|| normalized.endsWith("-prod") || normalized.endsWith("_prod")) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	public static void validateMode(SecurityProperties.Mode mode, boolean productionProfile) {

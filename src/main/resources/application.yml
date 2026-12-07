@@ -129,6 +129,7 @@ app:
     batch-size: ${RECONCILIATION_BATCH_SIZE:500}
     outbox-stuck-after: ${RECONCILIATION_OUTBOX_STUCK_AFTER:10m}
     lock-ttl: ${RECONCILIATION_LOCK_TTL:10m}
+    drift-grace-period: ${RECONCILIATION_DRIFT_GRACE_PERIOD:0s}
   retention:
     enabled: ${RETENTION_ENABLED:true}
     interval-ms: ${RETENTION_INTERVAL_MS:3600000}
