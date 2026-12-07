@@ -1,5 +1,11 @@
 package com.paymentcore.payment.outbox;
 
+import com.paymentcore.payment.domain.Payment;
+import com.paymentcore.payment.domain.PaymentStatus;
+import com.paymentcore.payment.event.MessagingProperties;
+import com.paymentcore.payment.event.PaymentCreatedEvent;
+import com.paymentcore.payment.event.PaymentEventType;
+import com.paymentcore.payment.event.PaymentStatusChangedEvent;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -9,14 +15,25 @@ import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Set;
 import java.util.UUID;
 
 @Entity
 @Table(name = "outbox_events")
 public class OutboxEvent {
+
+	private static final String PAYMENT_AGGREGATE = "PAYMENT";
+
+	private static final Set<Transition> ALLOWED_TRANSITIONS = Set.of(
+			new Transition(OutboxStatus.PENDING, OutboxStatus.PUBLISHED),
+			new Transition(OutboxStatus.PENDING, OutboxStatus.PENDING),
+			new Transition(OutboxStatus.PENDING, OutboxStatus.FAILED),
+			new Transition(OutboxStatus.FAILED, OutboxStatus.PENDING));
 
 	@Id
 	@GeneratedValue(strategy = GenerationType.UUID)
@@ -64,7 +81,6 @@ public class OutboxEvent {
 	private long version;
 
 	protected OutboxEvent() {
-		// Required by JPA.
 	}
 
 	public static OutboxEvent pending(String aggregateType, UUID aggregateId, String eventType, String exchange,
@@ -83,9 +99,48 @@ public class OutboxEvent {
 		return event;
 	}
 
+	public static OutboxEvent paymentCreated(Payment payment, MessagingProperties messaging, JsonMapper jsonMapper) {
+		PaymentCreatedEvent event = new PaymentCreatedEvent(UUID.randomUUID(), payment.getId(), payment.getAmount(),
+				payment.getCurrency(), payment.getMerchantReference(), payment.getStatus().name(), payment.getVersion(),
+				Instant.now());
+		return serialize(payment.getId(), PaymentEventType.CREATED, messaging.exchange(), messaging.createdRoutingKey(),
+				event, jsonMapper);
+	}
+
+	public static OutboxEvent paymentStatusChanged(Payment payment, PaymentStatus previousStatus,
+			MessagingProperties messaging, JsonMapper jsonMapper) {
+		PaymentStatusChangedEvent event = new PaymentStatusChangedEvent(UUID.randomUUID(), payment.getId(),
+				previousStatus.name(), payment.getStatus().name(), payment.getAmount(), payment.getCurrency(),
+				payment.getVersion(), Instant.now());
+		return serialize(payment.getId(), PaymentEventType.STATUS_CHANGED, messaging.exchange(),
+				messaging.statusChangedRoutingKey(), event, jsonMapper);
+	}
+
+	private static OutboxEvent serialize(UUID paymentId, PaymentEventType eventType, String exchange, String routingKey,
+			Object payload, JsonMapper jsonMapper) {
+		try {
+			return pending(PAYMENT_AGGREGATE, paymentId, eventType.wireName(), exchange, routingKey,
+					jsonMapper.writeValueAsString(payload));
+		}
+		catch (JacksonException ex) {
+			throw new IllegalStateException("Could not serialize outbox event " + eventType.wireName(), ex);
+		}
+	}
+
+	public static boolean canTransition(OutboxStatus from, OutboxStatus to) {
+		return ALLOWED_TRANSITIONS.contains(new Transition(from, to));
+	}
+
+	public static boolean canReplay(OutboxStatus from) {
+		return from == OutboxStatus.FAILED;
+	}
+
+	public static OutboxStatus afterFailure(int attempts, int maxAttempts) {
+		return attempts >= maxAttempts ? OutboxStatus.FAILED : OutboxStatus.PENDING;
+	}
+
 	public boolean isPublishableNow() {
-		return status == OutboxStatus.PENDING
-				&& (nextAttemptAt == null || !nextAttemptAt.isAfter(Instant.now()));
+		return status == OutboxStatus.PENDING && (nextAttemptAt == null || !nextAttemptAt.isAfter(Instant.now()));
 	}
 
 	public void markPublished() {
@@ -100,31 +155,21 @@ public class OutboxEvent {
 		requireTransition(OutboxStatus.PENDING);
 		this.attempts++;
 		this.lastError = error;
-		OutboxStatus nextStatus = OutboxStateMachine.afterFailure(this.attempts, maxAttempts);
+		OutboxStatus nextStatus = afterFailure(this.attempts, maxAttempts);
 		requireTransition(nextStatus);
 		this.status = nextStatus;
 		this.nextAttemptAt = nextStatus == OutboxStatus.PENDING ? Instant.now().plus(retryDelay) : null;
 	}
 
-	/**
-	 * Makes the row due again for the next publish attempt without resetting the
-	 * attempt count, so a row that is still broken fails fast instead of looping.
-	 * Giving a {@code FAILED} row a fresh budget is the operator replay in the
-	 * runbook, not this method.
-	 */
 	public void retryNow() {
 		requireTransition(OutboxStatus.PENDING);
 		this.status = OutboxStatus.PENDING;
 		this.nextAttemptAt = Instant.now();
 	}
 
-	/**
-	 * Operator replay of a {@code FAILED} outbox row: resets the attempt budget
-	 * and error and schedules immediate re-delivery.
-	 */
 	public void replay() {
-		if (!OutboxStateMachine.canReplay(this.status)) {
-			throw new OutboxStateException(this.status, OutboxStatus.PENDING);
+		if (!canReplay(this.status)) {
+			throw new StateException(this.status, OutboxStatus.PENDING);
 		}
 		this.status = OutboxStatus.PENDING;
 		this.attempts = 0;
@@ -133,8 +178,8 @@ public class OutboxEvent {
 	}
 
 	private void requireTransition(OutboxStatus targetStatus) {
-		if (!OutboxStateMachine.canTransition(this.status, targetStatus)) {
-			throw new OutboxStateException(this.status, targetStatus);
+		if (!canTransition(this.status, targetStatus)) {
+			throw new StateException(this.status, targetStatus);
 		}
 	}
 
@@ -192,6 +237,31 @@ public class OutboxEvent {
 
 	public long getVersion() {
 		return version;
+	}
+
+	private record Transition(OutboxStatus from, OutboxStatus to) {
+	}
+
+	public static class StateException extends RuntimeException {
+
+		private final OutboxStatus currentStatus;
+
+		private final OutboxStatus targetStatus;
+
+		public StateException(OutboxStatus currentStatus, OutboxStatus targetStatus) {
+			super("Outbox event cannot transition from " + currentStatus + " to " + targetStatus + ".");
+			this.currentStatus = currentStatus;
+			this.targetStatus = targetStatus;
+		}
+
+		public OutboxStatus getCurrentStatus() {
+			return currentStatus;
+		}
+
+		public OutboxStatus getTargetStatus() {
+			return targetStatus;
+		}
+
 	}
 
 }

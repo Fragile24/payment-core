@@ -18,24 +18,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
- * Publishes one outbox message and waits until RabbitMQ confirms it.
- *
- * <p>Spring AMQP's {@code basic.publish} is asynchronous: a successful return
- * only means the frame was written to the socket. With
- * {@code spring.rabbitmq.publisher-confirm-type=correlated} the broker sends an
- * {@code ack}/{@code nack} per message, correlated through
- * {@link CorrelationData}. Waiting for that confirm is what justifies moving
- * the outbox row to {@code PUBLISHED}.</p>
- *
- * <p>A confirmed message can still be unroutable. With
- * {@code publisher-returns} and the mandatory flag, the broker returns such a
- * message before confirming it; the returned message is stored on the
- * correlation data and is treated as a failed publish here instead of a silent
- * success.</p>
- *
- * <p>Every non-successful outcome is reported as
- * {@link OutboxPublishException}, which the caller records as a retryable
- * attempt.</p>
+ * Publishes one outbox message and awaits a correlated RabbitMQ broker confirm.
  */
 @Component
 public class ConfirmedMessagePublisher {
@@ -49,22 +32,13 @@ public class ConfirmedMessagePublisher {
 		this.properties = properties;
 	}
 
-	/**
-	 * Sends the event and blocks until the broker confirms it.
-	 * @param event the outbox row to publish
-	 * @throws OutboxPublishException when the send fails, the broker nacks or
-	 * returns the message, or the confirm times out
-	 */
 	public void publish(OutboxEvent event) {
-		// The id correlates the confirm with this send. It must be unique across
-		// retries of the same event, otherwise a late confirm from a previous
-		// attempt could be mistaken for the current one.
 		CorrelationData correlationData = new CorrelationData("%s:%s".formatted(event.getId(), UUID.randomUUID()));
 		try {
 			rabbitTemplate.send(event.getExchange(), event.getRoutingKey(), toMessage(event), correlationData);
 		}
 		catch (AmqpException ex) {
-			throw new OutboxPublishException(OutboxPublishException.Reason.CONNECTION,
+			throw new PublishException(PublishException.Reason.CONNECTION,
 					"could not send outboxId=%s: %s".formatted(event.getId(), ex.getMessage()), ex);
 		}
 		awaitConfirmation(event, correlationData);
@@ -89,29 +63,55 @@ public class ConfirmedMessagePublisher {
 			confirm = correlationData.getFuture().get(confirmTimeout.toMillis(), TimeUnit.MILLISECONDS);
 		}
 		catch (TimeoutException ex) {
-			throw new OutboxPublishException(OutboxPublishException.Reason.TIMEOUT,
+			throw new PublishException(PublishException.Reason.TIMEOUT,
 					"publisher confirm timeout after %s outboxId=%s".formatted(confirmTimeout, event.getId()), ex);
 		}
 		catch (InterruptedException ex) {
 			Thread.currentThread().interrupt();
-			throw new OutboxPublishException(OutboxPublishException.Reason.INTERRUPTED,
+			throw new PublishException(PublishException.Reason.INTERRUPTED,
 					"interrupted while waiting for publisher confirm outboxId=" + event.getId(), ex);
 		}
 		catch (ExecutionException ex) {
-			throw new OutboxPublishException(OutboxPublishException.Reason.CONFIRM_FAILED,
+			throw new PublishException(PublishException.Reason.CONFIRM_FAILED,
 					"publisher confirm failed outboxId=" + event.getId(), ex.getCause());
 		}
 		if (!confirm.ack()) {
-			throw new OutboxPublishException(OutboxPublishException.Reason.NACK,
+			throw new PublishException(PublishException.Reason.NACK,
 					"broker nacked message outboxId=%s reason=%s".formatted(event.getId(), confirm.reason()));
 		}
 		ReturnedMessage returned = correlationData.getReturned();
 		if (returned != null) {
-			throw new OutboxPublishException(OutboxPublishException.Reason.RETURNED,
+			throw new PublishException(PublishException.Reason.RETURNED,
 					"message returned as unroutable outboxId=%s exchange=%s routingKey=%s replyCode=%d replyText=%s"
 						.formatted(event.getId(), returned.getExchange(), returned.getRoutingKey(),
 								returned.getReplyCode(), returned.getReplyText()));
 		}
+	}
+
+	public static class PublishException extends AmqpException {
+
+		public enum Reason {
+
+			CONNECTION, NACK, TIMEOUT, RETURNED, INTERRUPTED, CONFIRM_FAILED
+
+		}
+
+		private final Reason reason;
+
+		public PublishException(Reason reason, String message) {
+			super(message);
+			this.reason = reason;
+		}
+
+		public PublishException(Reason reason, String message, Throwable cause) {
+			super(message, cause);
+			this.reason = reason;
+		}
+
+		public Reason getReason() {
+			return reason;
+		}
+
 	}
 
 }

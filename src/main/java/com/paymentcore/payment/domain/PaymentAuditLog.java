@@ -12,15 +12,15 @@ import jakarta.persistence.Table;
 import java.time.Instant;
 import java.util.UUID;
 
-/**
- * Append-only audit trail for payment state changes.
- *
- * <p>Audit rows are written in the same database transaction as the payment
- * change so that a committed payment always has a matching audit record.</p>
- */
 @Entity
 @Table(name = "payment_audit_logs")
 public class PaymentAuditLog {
+
+	public enum EventType {
+
+		PAYMENT_CREATED, PAYMENT_STATUS_CHANGED
+
+	}
 
 	@Id
 	@GeneratedValue(strategy = GenerationType.UUID)
@@ -31,7 +31,7 @@ public class PaymentAuditLog {
 
 	@Enumerated(EnumType.STRING)
 	@Column(name = "event_type", nullable = false, length = 32)
-	private PaymentAuditEventType eventType;
+	private EventType eventType;
 
 	@Enumerated(EnumType.STRING)
 	@Column(name = "from_status", length = 32)
@@ -48,10 +48,9 @@ public class PaymentAuditLog {
 	private Instant createdAt;
 
 	protected PaymentAuditLog() {
-		// Required by JPA.
 	}
 
-	public static PaymentAuditLog record(UUID paymentId, PaymentAuditEventType eventType, PaymentStatus fromStatus,
+	public static PaymentAuditLog record(UUID paymentId, EventType eventType, PaymentStatus fromStatus,
 			PaymentStatus toStatus, String details) {
 		PaymentAuditLog log = new PaymentAuditLog();
 		log.paymentId = paymentId;
@@ -71,7 +70,7 @@ public class PaymentAuditLog {
 		return paymentId;
 	}
 
-	public PaymentAuditEventType getEventType() {
+	public EventType getEventType() {
 		return eventType;
 	}
 

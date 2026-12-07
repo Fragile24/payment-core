@@ -25,7 +25,7 @@ transactional outbox solves the dual-write problem; publisher confirms solve the
 | Bounded wait | `app.outbox.confirm-timeout` (default 5s) | A stuck broker cannot pin the publisher forever |
 | Retry + exhaustion | `attempts`, `next_attempt_at`, `max-attempts`; row stays `PENDING`, then `FAILED` | Retries are explicit and observable; poison events stop early instead of hammering the broker |
 | Recovery after restart | `OutboxScheduler` polls due rows every `poll-interval-ms` | The only durable recovery path; the immediate dispatcher is best-effort |
-| Consumer-side poison messages | each payment queue dead-letters to `payment.events.dlx` → `<queue>.dlq` | A consumer rejection must not drop a payment event |
+| Consumer-side poison messages | each payment queue dead-letters to `payment.events.dlx` → `<queue>.dlq`; `DlqOpsController` provides non-destructive peek and broker-confirmed bounded redrive | A consumer rejection must not drop a payment event, and operators need safe recovery without raw broker tooling |
 
 **Semantics you must keep in mind**
 
@@ -49,6 +49,9 @@ transactional outbox solves the dual-write problem; publisher confirms solve the
   restarts it and publishes through the scheduler.
 - `ConfirmedMessagePublisherTest` covers ack, nack, timeout, returned and
   connection-failure outcomes.
+- `DlqOpsIntegrationTest` verifies queue depth listing, non-destructive `x-death`
+  peeking, dry-run previews, and broker-confirmed bounded redrive (`SOURCE_QUEUE`
+  and `EXCHANGE` modes).
 
 ### 1.1 Read model and reconciliation
 
@@ -64,7 +67,7 @@ net behind it. Design rationale: [ADR 0002](adr/0002-projection-consumer-and-rec
 | Poison messages | 3 attempts with exponential backoff, then reject without requeue → `payment.projection.dlq` | One malformed payload must not block the queue |
 | Drift detection | scheduled sweep compares `payments` with `payment_projection`, counts orphans and reports the outbox backlog | The consumer can lose a committed event (crash between ack and commit); only reconciliation can see that |
 | Safe repair | missing/stale projections are rebuilt from `payments`, never by mutating the source or republishing | Repair is idempotent, and the source of truth stays untouched |
-| One sweep at a time | lease row in `scheduled_job_lock` with `UPDATE ... WHERE locked_until < now()` | Two instances firing the same schedule would double-report and double-repair |
+| One sweep at a time | lease row in `scheduled_job_lock` with `UPDATE ... WHERE locked_until < now()` (`common.scheduling.DatabaseJobLock`) | Two instances firing the same schedule would double-report and double-repair |
 | Audit | `reconciliation_runs` + `reconciliation_findings` | "It ran at 03:00 and repaired 4 rows" is evidence, not a log line |
 
 At-least-once + idempotent consumer + version guard + periodic reconciliation is
@@ -125,19 +128,28 @@ and status — enough to reconstruct a delivery incident without leaking data.
 | Metric | Type | Tags | Use |
 | --- | --- | --- | --- |
 | `payment.created` | counter | `outcome=CREATED\|REPLAYED` | Traffic + idempotency replay ratio |
+| `payment.idempotency.cache` | counter | `outcome=hit\|conflict\|miss\|error` | Hot Redis idempotency cache hit rate & degradation |
 | `payment.transition` | counter | `action`, `outcome=APPLIED\|REPLAYED` | Lifecycle health |
+| `rate.limit.requests` | counter | `outcome=allowed\|rejected\|fail_open\|fail_closed` | Edge throttling & Redis backend health |
 | `outbox.publish` | counter | `result=confirmed\|failed`, `reason` | Delivery failure ratio |
 | `outbox.publish.duration` | timer | `result`, `reason` | Broker latency vs `confirm-timeout` |
+| `outbox.replay` | counter | `mode=single\|batch` | Manual outbox replay volume |
+| `dlq.inspected` | counter | `queue` | Operator DLQ peek frequency |
+| `dlq.redrive` | counter | `queue`, `outcome=redriven\|dry_run\|failed` | DLQ redrive volume and broker confirmation failures |
 | `payment.projection.events` | counter | `eventType`, `outcome=processed\|duplicate\|failed` | Consumer health; a rising `failed` means DLQ pressure |
 | `reconciliation.runs` | counter | `result=completed\|failed\|skipped` | Did the safety net actually run? |
 | `reconciliation.findings` | counter | `type` | Drift that a human must look at (orphan, stuck outbox) |
 | `reconciliation.repaired` | counter | — | How much the sweep had to fix |
 | `reconciliation.duration` | timer | `result` | Sweep cost as data grows |
+| `retention.runs` | counter | `result=completed\|dry_run\|skipped\|failed` | Did scheduled retention run? |
+| `retention.deleted` / `retention.eligible` | counter | `target=idempotency_keys\|processed_events\|published_outbox` | Operational table purge volume |
+| `retention.duration` | timer | `result` | Cleanup batch cost |
 | JVM/HTTP (`http.server.requests`, Hikari, RabbitMQ) | boot-provided | framework tags | Baseline SLOs |
 
-**Cardinality rule:** tags are enums only. A tag with payment id, merchant
-reference, or idempotency key creates an unbounded number of time series and will
-take down Prometheus before it takes down the service.
+**Cardinality rule:** tags are enums (or bounded allowlisted queue names) only.
+A tag with payment id, merchant reference, client IP, or idempotency key creates
+an unbounded number of time series and will take down Prometheus before it takes
+down the service.
 
 Suggested alerts:
 
@@ -148,6 +160,9 @@ Suggested alerts:
 - `payment.transition{outcome="REPLAYED"}` suddenly dominating → clients retrying
   because of a downstream problem.
 - `outbox.publish{reason="connection"}` spike → broker/network outage.
+- `rate(rate.limit.requests{outcome="fail_closed"}[5m]) > 0` → Redis outage
+  actively rejecting payment traffic.
+- `retention.runs{result="failed"} > 0` → cleanup job failing; watch table bloat.
 
 ### 2.4 Health
 
@@ -164,7 +179,7 @@ Suggested alerts:
 
 ---
 
-## 3. Security
+## 3. Security & Edge Protection
 
 - `app.security.mode` is an explicit enum: `OPEN` or `JWT`.
 - `SecurityModePolicy` fails application startup when `prod` is active and the
@@ -173,16 +188,20 @@ Suggested alerts:
 - The `prod` profile defaults to `JWT` and disables Swagger/OpenAPI at runtime;
   the API contract is still generated and reviewed at build time.
 - Public surface: health, info, Prometheus, Swagger (non-prod). Everything else
-  is authenticated in JWT mode, and `/api/v1/ops/**` requires `SCOPE_<ops-scope>`
-  (default `payments:ops`) so regular payment callers cannot trigger outbox
-  replays or reconciliation sweeps.
+  is authenticated in JWT mode, and `/api/v1/ops/**` (outbox, reconciliation,
+  DLQ, and retention ops) requires `SCOPE_<ops-scope>` (default `payments:ops`)
+  so regular payment callers cannot trigger operational mutations.
+- **Redis Rate Limiting (`PaymentRateLimitFilter` + `RedisTokenBucketRateLimiter`):**
+  Atomic Lua token-bucket limiter on `/api/v1/payments/**` keyed by JWT
+  principal (or client IP in `OPEN` mode), returning RFC 9457 `429 Too Many Requests`
+  with `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining`, and an
+  explicit `RateLimitFailureMode` (`FAIL_OPEN` vs `FAIL_CLOSED` → `503`).
 - `management.endpoints.web.exposure.include` is restricted per profile
   (`health,info,prometheus` in prod).
 
 Remaining risks to address at the platform edge: TLS termination, network
-policy restricting `/actuator/prometheus` to the monitoring namespace, rate
-limiting (Redis is provisioned but not wired yet), and token scope/merchant
-ownership checks once multi-tenancy exists.
+policy restricting `/actuator/prometheus` to the monitoring namespace, and
+token scope/merchant ownership checks once multi-tenancy exists.
 
 ---
 
@@ -196,7 +215,9 @@ ownership checks once multi-tenancy exists.
 
 - All configuration properties are constructor-bound records with
   `@Validated`: missing or nonsensical values fail at startup
-  (`OutboxProperties`, `MessagingProperties`, `SecurityProperties`).
+  (`OutboxProperties`, `MessagingProperties`, `SecurityProperties`,
+  `RateLimitProperties`, `IdempotencyCacheProperties`, `ReconciliationProperties`,
+  `RetentionProperties`).
 - Secrets come from the environment/secret manager, never from
   `application.yml`; `.env.example` documents the shape without values.
 - Add new settings as typed properties, not as `@Value` lookups: they are then
@@ -204,20 +225,26 @@ ownership checks once multi-tenancy exists.
 
 ---
 
-## 5. Data
+## 5. Data & Retention
 
-- Flyway is forward-only. Migrations are small, reviewed, and run before the
-  app starts.
+- Flyway is forward-only. Migrations (`V1`–`V10`) are small, reviewed, and run
+  before the app starts.
 - Constraints live in the database, not only in Java: status domains, lifecycle
   timestamp invariants, positive amount, foreign keys. The application's state
   machines are the first line; the database is the last.
-- Indexes added in `V4__operational_indexes.sql` exist for operational queries
-  (idempotency retention, failed-outbox forensics) rather than for the happy
-  path.
+- Operational and retention indexes (`V4`, `V9`, `V10`) keep support queries
+  and batched deletes cheap without sequential scans.
+- **Hot Idempotency Cache (`RedisIdempotencyCache`):** Accelerates repeat
+  `POST /api/v1/payments` replays and conflict detection in Redis while keeping
+  PostgreSQL `idempotency_keys` as the ACID source of truth and degrading
+  gracefully on Redis failures.
+- **Lease-Guarded Retention (`RetentionService` + `RetentionScheduler`):**
+  Serializes cleanup across replicas using `DatabaseJobLock` (`data-retention`
+  lease) and purges expired `idempotency_keys`, `processed_events`, and
+  already-`PUBLISHED` `outbox_events` in bounded batches with dry-run support.
+  `PENDING` and `FAILED` outbox rows are never deleted.
 - Pessimistic locks protect payment transitions and outbox publishing; the
   optimistic `@Version` remains as a stale-write guard.
-- Gap: there is no retention job yet for `idempotency_keys`. The index is in
-  place; the scheduled cleanup is roadmap work.
 
 ---
 
@@ -226,14 +253,15 @@ ownership checks once multi-tenancy exists.
 | Gate | Tool | What it catches |
 | --- | --- | --- |
 | Toolchain | Maven Enforcer | Wrong JDK/Maven; duplicate dependency versions |
-| Architecture | ArchUnit (`ArchitectureTest`) | Domain depending on services, controllers reaching into repositories, cyclic package slices, field injection, naming drift |
-| Tests | Surefire + Testcontainers | Real PostgreSQL, RabbitMQ and Redis semantics (constraints, confirms, DLQ args) |
+| Architecture | ArchUnit (`ArchitectureTest`) | Domain depending on services, controllers reaching into repositories, cyclic package slices, cross-module boundary leaks (`common`, `payment`, `ledger`, `reconciliation`, `dlq`, `retention`), field injection, naming drift |
+| Tests | Surefire + Testcontainers | Real PostgreSQL 17, RabbitMQ 4 and Redis 8 semantics (constraints, confirms, DLQ `x-death`, Lua rate limiting, hot cache, retention) |
 | Coverage | JaCoCo `check` on `verify` (80% lines) | Silent regression in tested behaviour |
 | CI | `.github/workflows/ci.yml` | Runs the full `verify` on every push/PR, uploads reports |
 
 Why an architecture test instead of a wiki page: diagrams rot, tests fail. The
 rules in `ArchitectureTest` are the minimum contract (domain purity, API →
-service boundary, acyclic slices), not a complete design document.
+service boundary, acyclic slices, strict module edges), not a complete design
+document.
 
 The Docker image is multi-stage, runs as a non-root user, and has a container
 health check. Image scanning (Trivy/Grype) and SBOM generation are the next
@@ -251,19 +279,18 @@ entry. If it does not, the alert is noise.
 
 ## 8. Known gaps (deliberate, documented)
 
-1. Idempotency key retention/cleanup job.
-2. RabbitMQ DLQ inspection/redrive endpoints (complementing the outbox replay and reconciliation ops API).
-3. Split the projection consumer into its own deployable when its load diverges
+1. Split the projection consumer into its own deployable when its load diverges
    from the payment API.
-4. Quorum queues instead of classic durable queues for stronger broker-side
+2. Quorum queues instead of classic durable queues for stronger broker-side
    durability.
-5. OpenTelemetry tracing across HTTP → DB → RabbitMQ.
-6. Rate limiting backed by Redis (`payment.*` endpoints).
-7. Contract tests for downstream event schemas.
-8. Load test with confirm latency and consumer lag under broker pressure.
-9. Secrets management, TLS, WAF, and Prometheus network isolation at the edge.
-10. Incremental reconciliation (watermark on `payments.updated_at`) for large
-    tables.
+3. OpenTelemetry tracing across HTTP → DB → RabbitMQ.
+4. Contract tests for downstream event schemas.
+5. Load test with confirm latency and consumer lag under broker pressure.
+6. Secrets management, TLS, WAF, and Prometheus network isolation at the edge.
+7. Incremental reconciliation (watermark on `payments.updated_at`) for large
+   tables.
+8. Multi-tenancy (`merchant_id` scoping on payments, idempotency keys, and JWT
+   ownership checks).
 
 Each of these is an independent, testable increment — which is the point of a
 production-ready baseline: you add capabilities without redesigning the core.

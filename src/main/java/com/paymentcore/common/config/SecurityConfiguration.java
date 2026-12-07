@@ -19,10 +19,6 @@ public class SecurityConfiguration {
 
 	private static final Logger log = LoggerFactory.getLogger(SecurityConfiguration.class);
 
-	/**
-	 * Endpoints that are reachable without a token in every mode: probes, metrics,
-	 * the OpenAPI document and error rendering.
-	 */
 	private static final String[] PUBLIC_ENDPOINTS = { "/actuator/health", "/actuator/health/**", "/actuator/info",
 			"/actuator/prometheus", "/error", "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**" };
 
@@ -31,8 +27,15 @@ public class SecurityConfiguration {
 	private final SecurityProperties properties;
 
 	public SecurityConfiguration(SecurityProperties properties, Environment environment) {
-		SecurityModePolicy.validate(properties.mode(), environment.acceptsProfiles(Profiles.of("prod")));
+		validateMode(properties.mode(), environment.acceptsProfiles(Profiles.of("prod")));
 		this.properties = properties;
+	}
+
+	public static void validateMode(SecurityProperties.Mode mode, boolean productionProfile) {
+		if (productionProfile && mode == SecurityProperties.Mode.OPEN) {
+			throw new IllegalStateException(
+					"app.security.mode=OPEN is not allowed with the prod profile. Configure JWT/OpenID Connect.");
+		}
 	}
 
 	@Bean

@@ -15,15 +15,7 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /**
- * Turns a create request into the canonical form the payment is stored and
- * fingerprinted from.
- *
- * <p>Two callers reach payment creation: the HTTP layer, which has already
- * rejected shape errors through bean validation, and application code that calls
- * {@link PaymentService} directly. The rules here are therefore the ones that
- * must hold regardless of how the request arrived: an amount that can be stored
- * and hashed unambiguously, an ISO currency, values within the documented
- * lengths, and a usable idempotency key.</p>
+ * Validates, canonicalizes, and length-prefix fingerprints payment creation requests.
  */
 public final class PaymentRequestNormalizer {
 
@@ -39,10 +31,10 @@ public final class PaymentRequestNormalizer {
 	private PaymentRequestNormalizer() {
 	}
 
-	public static NormalizedPaymentRequest normalize(String idempotencyKey, CreatePaymentRequest request) {
+	public static Normalized normalize(String idempotencyKey, CreatePaymentRequest request) {
 		String key = requireIdempotencyKey(idempotencyKey);
 		if (request == null || request.amount() == null || request.currency() == null) {
-			throw new InvalidPaymentRequestException("request", "amount and currency are required.");
+			throw new InvalidRequestException("request", "amount and currency are required.");
 		}
 
 		BigDecimal amount = requireAmount(request.amount());
@@ -52,19 +44,20 @@ public final class PaymentRequestNormalizer {
 		String description = requireLength("description", trimToNull(request.description()),
 				Payment.DESCRIPTION_MAX_LENGTH);
 
-		return new NormalizedPaymentRequest(key, amount, currency, merchantReference, description,
+		return new Normalized(key, amount, currency, merchantReference, description,
 				fingerprint(amount, currency, merchantReference, description));
 	}
 
 	private static String requireIdempotencyKey(String rawKey) {
 		if (rawKey == null || rawKey.isBlank()) {
-			throw new InvalidPaymentRequestException(IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_HEADER + " is required.");
+			throw new InvalidRequestException(IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_HEADER + " is required.");
 		}
 		String key = rawKey.trim();
 		if (!IDEMPOTENCY_KEY.matcher(key).matches()) {
-			throw new InvalidPaymentRequestException(IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_HEADER + " must be "
-					+ IDEMPOTENCY_KEY_MIN_LENGTH + "-" + IdempotencyRecord.MAX_IDEMPOTENCY_KEY_LENGTH
-					+ " characters and use only letters, digits, '.', '_', ':' or '-'.");
+			throw new InvalidRequestException(IDEMPOTENCY_KEY_HEADER,
+					IDEMPOTENCY_KEY_HEADER + " must be " + IDEMPOTENCY_KEY_MIN_LENGTH + "-"
+							+ IdempotencyRecord.MAX_IDEMPOTENCY_KEY_LENGTH
+							+ " characters and use only letters, digits, '.', '_', ':' or '-'.");
 		}
 		return key;
 	}
@@ -75,14 +68,14 @@ public final class PaymentRequestNormalizer {
 			amount = rawAmount.setScale(Payment.MONEY_SCALE, RoundingMode.UNNECESSARY);
 		}
 		catch (ArithmeticException ex) {
-			throw new InvalidPaymentRequestException("amount",
+			throw new InvalidRequestException("amount",
 					"amount must have at most " + Payment.MONEY_SCALE + " decimal places.");
 		}
 		if (amount.signum() <= 0) {
-			throw new InvalidPaymentRequestException("amount", "amount must be greater than zero.");
+			throw new InvalidRequestException("amount", "amount must be greater than zero.");
 		}
 		if (amount.precision() - amount.scale() > Payment.AMOUNT_MAX_INTEGER_DIGITS) {
-			throw new InvalidPaymentRequestException("amount", "amount is too large.");
+			throw new InvalidRequestException("amount", "amount is too large.");
 		}
 		return amount;
 	}
@@ -93,14 +86,14 @@ public final class PaymentRequestNormalizer {
 			Currency.getInstance(currency);
 		}
 		catch (IllegalArgumentException ex) {
-			throw new InvalidPaymentRequestException("currency", "currency must be a valid ISO 4217 code.");
+			throw new InvalidRequestException("currency", "currency must be a valid ISO 4217 code.");
 		}
 		return currency;
 	}
 
 	private static String requireLength(String field, String value, int maxLength) {
 		if (value != null && value.length() > maxLength) {
-			throw new InvalidPaymentRequestException(field, field + " must be at most " + maxLength + " characters.");
+			throw new InvalidRequestException(field, field + " must be at most " + maxLength + " characters.");
 		}
 		return value;
 	}
@@ -110,8 +103,7 @@ public final class PaymentRequestNormalizer {
 		String canonical = FINGERPRINT_VERSION + "|" + amount.toPlainString() + "|" + currency + "|"
 				+ canonicalPart(merchantReference) + "|" + canonicalPart(description);
 		try {
-			byte[] digest = MessageDigest.getInstance("SHA-256")
-				.digest(canonical.getBytes(StandardCharsets.UTF_8));
+			byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
 			return HexFormat.of().formatHex(digest);
 		}
 		catch (NoSuchAlgorithmException ex) {
@@ -119,10 +111,6 @@ public final class PaymentRequestNormalizer {
 		}
 	}
 
-	/**
-	 * Encodes an optional field with its length so that no combination of
-	 * separators inside two different values can produce the same fingerprint.
-	 */
 	private static String canonicalPart(String value) {
 		return value == null ? "-1:" : value.length() + ":" + value;
 	}
@@ -133,6 +121,25 @@ public final class PaymentRequestNormalizer {
 		}
 		String trimmed = value.trim();
 		return trimmed.isEmpty() ? null : trimmed;
+	}
+
+	public record Normalized(String idempotencyKey, BigDecimal amount, String currency, String merchantReference,
+			String description, String requestHash) {
+	}
+
+	public static class InvalidRequestException extends RuntimeException {
+
+		private final String field;
+
+		public InvalidRequestException(String field, String message) {
+			super(message);
+			this.field = field;
+		}
+
+		public String getField() {
+			return field;
+		}
+
 	}
 
 }

@@ -1,5 +1,6 @@
 package com.paymentcore.payment.outbox;
 
+import com.paymentcore.payment.outbox.ConfirmedMessagePublisher.PublishException;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -55,7 +56,7 @@ class OutboxPublisherTest {
 	void recordsFailureAndSchedulesRetryWhenBrokerDoesNotConfirm() {
 		OutboxEvent event = pendingEvent();
 		when(outboxEvents.findByIdForUpdate(event.getId())).thenReturn(Optional.of(event));
-		doThrow(new OutboxPublishException(OutboxPublishException.Reason.TIMEOUT,
+		doThrow(new PublishException(PublishException.Reason.TIMEOUT,
 				"publisher confirm timeout after 2s outboxId=" + event.getId())).when(messagePublisher)
 			.publish(event);
 
@@ -77,7 +78,7 @@ class OutboxPublisherTest {
 	void reportsConnectionFailuresWithTheirOwnReason() {
 		OutboxEvent event = pendingEvent();
 		when(outboxEvents.findByIdForUpdate(event.getId())).thenReturn(Optional.of(event));
-		doThrow(new OutboxPublishException(OutboxPublishException.Reason.CONNECTION,
+		doThrow(new PublishException(PublishException.Reason.CONNECTION,
 				"could not send outboxId=%s: connection refused".formatted(event.getId()),
 				new org.springframework.amqp.AmqpConnectException(new java.net.ConnectException("refused"))))
 			.when(messagePublisher)
@@ -96,12 +97,11 @@ class OutboxPublisherTest {
 	void givesUpAfterMaxAttempts() {
 		OutboxEvent event = pendingEvent();
 		when(outboxEvents.findByIdForUpdate(event.getId())).thenReturn(Optional.of(event));
-		doThrow(new OutboxPublishException(OutboxPublishException.Reason.NACK, "broker nacked message"))
+		doThrow(new PublishException(PublishException.Reason.NACK, "broker nacked message"))
 			.when(messagePublisher)
 			.publish(event);
 
 		for (int attempt = 1; attempt <= 3; attempt++) {
-			// Make the row due again, as the retry scheduler would.
 			if (attempt > 1) {
 				event.retryNow();
 			}

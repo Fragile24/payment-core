@@ -14,13 +14,6 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.UUID;
 
-/**
- * The payment aggregate.
- *
- * <p>The length and precision constants are the Java side of the column
- * definitions in the Flyway migrations. The request DTO and the request
- * normalizer use them too, so a limit is written once.</p>
- */
 @Entity
 @Table(name = "payments")
 public class Payment {
@@ -29,7 +22,6 @@ public class Payment {
 
 	public static final int MONEY_SCALE = 2;
 
-	/** Integer digits that fit in {@link #AMOUNT_PRECISION} with {@link #MONEY_SCALE}. */
 	public static final int AMOUNT_MAX_INTEGER_DIGITS = AMOUNT_PRECISION - MONEY_SCALE;
 
 	public static final int MERCHANT_REFERENCE_MAX_LENGTH = 128;
@@ -82,7 +74,6 @@ public class Payment {
 	private Instant failedAt;
 
 	protected Payment() {
-		// Required by JPA.
 	}
 
 	public static Payment initiate(BigDecimal amount, String currency, String merchantReference, String description) {
@@ -97,24 +88,18 @@ public class Payment {
 		return payment;
 	}
 
-	/**
-	 * Applies a lifecycle action. Repeating an action the payment has already
-	 * reached is a replay and changes nothing; any other transition the action
-	 * does not allow is rejected.
-	 */
-	public PaymentTransitionOutcome apply(PaymentAction action) {
+	public TransitionOutcome apply(PaymentAction action) {
 		if (action.isReplayOf(this.status)) {
-			return PaymentTransitionOutcome.REPLAYED;
+			return TransitionOutcome.REPLAYED;
 		}
 		if (!action.appliesFrom(this.status)) {
-			throw new PaymentStateException(this.id, this.status, action);
+			throw new StateException(this.id, this.status, action);
 		}
-
 		Instant now = Instant.now();
 		this.status = action.targetStatus();
 		action.stampOn(this, now);
 		this.updatedAt = now;
-		return PaymentTransitionOutcome.APPLIED;
+		return TransitionOutcome.APPLIED;
 	}
 
 	void markAuthorized(Instant at) {
@@ -191,6 +176,41 @@ public class Payment {
 
 	public Instant getFailedAt() {
 		return failedAt;
+	}
+
+	public enum TransitionOutcome {
+
+		APPLIED, REPLAYED
+
+	}
+
+	public static class StateException extends RuntimeException {
+
+		private final PaymentStatus currentStatus;
+
+		private final PaymentAction action;
+
+		private final PaymentStatus targetStatus;
+
+		public StateException(UUID paymentId, PaymentStatus currentStatus, PaymentAction action) {
+			super("Payment '" + paymentId + "' cannot perform " + action + " from " + currentStatus + ".");
+			this.currentStatus = currentStatus;
+			this.action = action;
+			this.targetStatus = action.targetStatus();
+		}
+
+		public PaymentStatus getCurrentStatus() {
+			return currentStatus;
+		}
+
+		public PaymentAction getAction() {
+			return action;
+		}
+
+		public PaymentStatus getTargetStatus() {
+			return targetStatus;
+		}
+
 	}
 
 }

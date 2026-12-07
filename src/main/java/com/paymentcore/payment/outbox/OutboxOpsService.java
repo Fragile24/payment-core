@@ -10,6 +10,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -35,33 +36,33 @@ public class OutboxOpsService {
 	}
 
 	@Transactional(readOnly = true)
-	public Page<OutboxEventResponse> list(OutboxStatus status, Pageable pageable) {
+	public Page<EventResponse> list(OutboxStatus status, Pageable pageable) {
 		Page<OutboxEvent> page = status != null ? outboxEvents.findByStatusOrderByCreatedAtDesc(status, pageable)
 				: outboxEvents.findAllByOrderByCreatedAtDesc(pageable);
-		return page.map(OutboxEventResponse::from);
+		return page.map(EventResponse::from);
 	}
 
 	@Transactional(readOnly = true)
-	public OutboxEventResponse get(UUID outboxEventId) {
+	public EventResponse get(UUID outboxEventId) {
 		return outboxEvents.findById(outboxEventId)
-			.map(OutboxEventResponse::from)
-			.orElseThrow(() -> new OutboxEventNotFoundException(outboxEventId));
+			.map(EventResponse::from)
+			.orElseThrow(() -> new NotFoundException(outboxEventId));
 	}
 
 	@Transactional
-	public OutboxEventResponse replay(UUID outboxEventId) {
+	public EventResponse replay(UUID outboxEventId) {
 		OutboxEvent event = outboxEvents.findByIdForUpdate(outboxEventId)
-			.orElseThrow(() -> new OutboxEventNotFoundException(outboxEventId));
+			.orElseThrow(() -> new NotFoundException(outboxEventId));
 		event.replay();
-		eventPublisher.publishEvent(new OutboxEventCreated(event.getId()));
+		eventPublisher.publishEvent(new OutboxPublisher.Created(event.getId()));
 		metrics.recordReplayed("single", 1);
 		log.info("Outbox event replayed outboxId={} eventType={} aggregateId={}", event.getId(), event.getEventType(),
 				event.getAggregateId());
-		return OutboxEventResponse.from(event);
+		return EventResponse.from(event);
 	}
 
 	@Transactional
-	public OutboxBatchReplayResponse replayFailed(int limit) {
+	public BatchReplayResponse replayFailed(int limit) {
 		if (limit < 1 || limit > MAX_BATCH_REPLAY_LIMIT) {
 			throw new InvalidQueryParameterException("limit",
 					"Limit must be between 1 and " + MAX_BATCH_REPLAY_LIMIT + ".");
@@ -71,16 +72,40 @@ public class OutboxOpsService {
 		List<UUID> replayedIds = new ArrayList<>();
 		for (UUID id : candidateIds) {
 			OutboxEvent event = outboxEvents.findByIdForUpdate(id).orElse(null);
-			if (event == null || !OutboxStateMachine.canReplay(event.getStatus())) {
+			if (event == null || !OutboxEvent.canReplay(event.getStatus())) {
 				continue;
 			}
 			event.replay();
-			eventPublisher.publishEvent(new OutboxEventCreated(event.getId()));
+			eventPublisher.publishEvent(new OutboxPublisher.Created(event.getId()));
 			replayedIds.add(event.getId());
 		}
 		metrics.recordReplayed("batch", replayedIds.size());
 		log.info("Batch replayed failed outbox events count={}", replayedIds.size());
-		return new OutboxBatchReplayResponse(replayedIds.size(), List.copyOf(replayedIds));
+		return new BatchReplayResponse(replayedIds.size(), List.copyOf(replayedIds));
+	}
+
+	public record EventResponse(UUID id, String aggregateType, UUID aggregateId, String eventType, String exchange,
+			String routingKey, OutboxStatus status, int attempts, Instant nextAttemptAt, String lastError,
+			Instant createdAt, Instant publishedAt, long version) {
+
+		public static EventResponse from(OutboxEvent event) {
+			return new EventResponse(event.getId(), event.getAggregateType(), event.getAggregateId(),
+					event.getEventType(), event.getExchange(), event.getRoutingKey(), event.getStatus(),
+					event.getAttempts(), event.getNextAttemptAt(), event.getLastError(), event.getCreatedAt(),
+					event.getPublishedAt(), event.getVersion());
+		}
+
+	}
+
+	public record BatchReplayResponse(int replayedCount, List<UUID> replayedIds) {
+	}
+
+	static class NotFoundException extends RuntimeException {
+
+		NotFoundException(UUID outboxEventId) {
+			super("Outbox event " + outboxEventId + " was not found.");
+		}
+
 	}
 
 }

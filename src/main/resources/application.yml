@@ -93,6 +93,18 @@ app:
   security:
     mode: ${SECURITY_MODE:OPEN}
     ops-scope: ${SECURITY_OPS_SCOPE:payments:ops}
+  rate-limit:
+    enabled: ${RATE_LIMIT_ENABLED:true}
+    capacity: ${RATE_LIMIT_CAPACITY:100}
+    refill-tokens: ${RATE_LIMIT_REFILL_TOKENS:100}
+    refill-period: ${RATE_LIMIT_REFILL_PERIOD:1m}
+    failure-mode: ${RATE_LIMIT_FAILURE_MODE:FAIL_OPEN}
+    key-prefix: ${RATE_LIMIT_KEY_PREFIX:payment-core:ratelimit:}
+  idempotency:
+    cache:
+      enabled: ${IDEMPOTENCY_CACHE_ENABLED:true}
+      ttl: ${IDEMPOTENCY_CACHE_TTL:15m}
+      key-prefix: ${IDEMPOTENCY_CACHE_KEY_PREFIX:payment-core:idempotency:}
   messaging:
     exchange: payment.events
     dead-letter-exchange: payment.events.dlx
@@ -117,6 +129,17 @@ app:
     batch-size: ${RECONCILIATION_BATCH_SIZE:500}
     outbox-stuck-after: ${RECONCILIATION_OUTBOX_STUCK_AFTER:10m}
     lock-ttl: ${RECONCILIATION_LOCK_TTL:10m}
+  retention:
+    enabled: ${RETENTION_ENABLED:true}
+    interval-ms: ${RETENTION_INTERVAL_MS:3600000}
+    initial-delay-ms: ${RETENTION_INITIAL_DELAY_MS:60000}
+    batch-size: ${RETENTION_BATCH_SIZE:500}
+    max-batches-per-run: ${RETENTION_MAX_BATCHES_PER_RUN:10}
+    idempotency-key-ttl: ${RETENTION_IDEMPOTENCY_KEY_TTL:7d}
+    processed-event-ttl: ${RETENTION_PROCESSED_EVENT_TTL:30d}
+    published-outbox-ttl: ${RETENTION_PUBLISHED_OUTBOX_TTL:14d}
+    lock-ttl: ${RETENTION_LOCK_TTL:10m}
+    dry-run: ${RETENTION_DRY_RUN:false}
 
 springdoc:
   api-docs:

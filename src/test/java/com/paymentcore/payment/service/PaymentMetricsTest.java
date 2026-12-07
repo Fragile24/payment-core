@@ -1,7 +1,7 @@
 package com.paymentcore.payment.service;
 
+import com.paymentcore.payment.domain.Payment;
 import com.paymentcore.payment.domain.PaymentAction;
-import com.paymentcore.payment.domain.PaymentTransitionOutcome;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
@@ -15,9 +15,9 @@ class PaymentMetricsTest {
 
 	@Test
 	void countsCreationOutcomes() {
-		metrics.recordCreated(PaymentCreationOutcome.CREATED);
-		metrics.recordCreated(PaymentCreationOutcome.REPLAYED);
-		metrics.recordCreated(PaymentCreationOutcome.REPLAYED);
+		metrics.recordCreated(PaymentService.CreationOutcome.CREATED);
+		metrics.recordCreated(PaymentService.CreationOutcome.REPLAYED);
+		metrics.recordCreated(PaymentService.CreationOutcome.REPLAYED);
 
 		assertThat(meterRegistry.get("payment.created").tag("outcome", "CREATED").counter().count()).isEqualTo(1);
 		assertThat(meterRegistry.get("payment.created").tag("outcome", "REPLAYED").counter().count()).isEqualTo(2);
@@ -25,8 +25,8 @@ class PaymentMetricsTest {
 
 	@Test
 	void countsTransitionsByActionAndOutcome() {
-		metrics.recordTransition(PaymentAction.AUTHORIZE, PaymentTransitionOutcome.APPLIED);
-		metrics.recordTransition(PaymentAction.AUTHORIZE, PaymentTransitionOutcome.REPLAYED);
+		metrics.recordTransition(PaymentAction.AUTHORIZE, Payment.TransitionOutcome.APPLIED);
+		metrics.recordTransition(PaymentAction.AUTHORIZE, Payment.TransitionOutcome.REPLAYED);
 
 		assertThat(meterRegistry.get("payment.transition")
 			.tag("action", "AUTHORIZE")

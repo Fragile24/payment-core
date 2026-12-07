@@ -1,5 +1,6 @@
 package com.paymentcore.payment.outbox;
 
+import com.paymentcore.payment.outbox.ConfirmedMessagePublisher.PublishException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -36,7 +37,6 @@ class ConfirmedMessagePublisherTest {
 	void setUp() {
 		this.rabbitTemplate = mock(RabbitTemplate.class);
 		this.sentCorrelation = new AtomicReference<>();
-		// Short confirm timeout so the timeout case stays fast.
 		OutboxProperties properties = new OutboxProperties(3, Duration.ofSeconds(10), Duration.ofMillis(150), 100);
 		this.publisher = new ConfirmedMessagePublisher(this.rabbitTemplate, properties);
 	}
@@ -63,8 +63,8 @@ class ConfirmedMessagePublisherTest {
 			.complete(new CorrelationData.Confirm(false, "disk full")));
 
 		assertThatThrownBy(() -> publisher.publish(pendingEvent()))
-			.isInstanceOfSatisfying(OutboxPublishException.class, (ex) -> {
-				assertThat(ex.getReason()).isEqualTo(OutboxPublishException.Reason.NACK);
+			.isInstanceOfSatisfying(PublishException.class, (ex) -> {
+				assertThat(ex.getReason()).isEqualTo(PublishException.Reason.NACK);
 				assertThat(ex).hasMessageContaining("nacked").hasMessageContaining("disk full");
 			});
 	}
@@ -72,12 +72,11 @@ class ConfirmedMessagePublisherTest {
 	@Test
 	void failsWhenConfirmNeverArrives() {
 		stubSend((correlationData) -> {
-			// Simulates a broker that accepted the frame but never confirms it.
 		});
 
 		assertThatThrownBy(() -> publisher.publish(pendingEvent()))
-			.isInstanceOfSatisfying(OutboxPublishException.class, (ex) -> {
-				assertThat(ex.getReason()).isEqualTo(OutboxPublishException.Reason.TIMEOUT);
+			.isInstanceOfSatisfying(PublishException.class, (ex) -> {
+				assertThat(ex.getReason()).isEqualTo(PublishException.Reason.TIMEOUT);
 				assertThat(ex).hasMessageContaining("confirm timeout");
 			});
 	}
@@ -91,8 +90,8 @@ class ConfirmedMessagePublisherTest {
 		});
 
 		assertThatThrownBy(() -> publisher.publish(pendingEvent()))
-			.isInstanceOfSatisfying(OutboxPublishException.class, (ex) -> {
-				assertThat(ex.getReason()).isEqualTo(OutboxPublishException.Reason.RETURNED);
+			.isInstanceOfSatisfying(PublishException.class, (ex) -> {
+				assertThat(ex.getReason()).isEqualTo(PublishException.Reason.RETURNED);
 				assertThat(ex).hasMessageContaining("unroutable").hasMessageContaining("312");
 			});
 	}
@@ -104,8 +103,8 @@ class ConfirmedMessagePublisherTest {
 		}).when(rabbitTemplate).send(anyString(), anyString(), any(Message.class), any(CorrelationData.class));
 
 		assertThatThrownBy(() -> publisher.publish(pendingEvent()))
-			.isInstanceOfSatisfying(OutboxPublishException.class, (ex) -> {
-				assertThat(ex.getReason()).isEqualTo(OutboxPublishException.Reason.CONNECTION);
+			.isInstanceOfSatisfying(PublishException.class, (ex) -> {
+				assertThat(ex.getReason()).isEqualTo(PublishException.Reason.CONNECTION);
 				assertThat(ex).hasMessageContaining("connection refused");
 			});
 	}

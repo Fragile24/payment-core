@@ -12,26 +12,26 @@ class OutboxStateMachineTest {
 
 	@Test
 	void allowsOnlyDeclaredOutboxTransitions() {
-		assertThat(OutboxStateMachine.canTransition(OutboxStatus.PENDING, OutboxStatus.PUBLISHED)).isTrue();
-		assertThat(OutboxStateMachine.canTransition(OutboxStatus.PENDING, OutboxStatus.PENDING)).isTrue();
-		assertThat(OutboxStateMachine.canTransition(OutboxStatus.PENDING, OutboxStatus.FAILED)).isTrue();
-		assertThat(OutboxStateMachine.canTransition(OutboxStatus.FAILED, OutboxStatus.PENDING)).isTrue();
+		assertThat(OutboxEvent.canTransition(OutboxStatus.PENDING, OutboxStatus.PUBLISHED)).isTrue();
+		assertThat(OutboxEvent.canTransition(OutboxStatus.PENDING, OutboxStatus.PENDING)).isTrue();
+		assertThat(OutboxEvent.canTransition(OutboxStatus.PENDING, OutboxStatus.FAILED)).isTrue();
+		assertThat(OutboxEvent.canTransition(OutboxStatus.FAILED, OutboxStatus.PENDING)).isTrue();
 
-		assertThat(OutboxStateMachine.canTransition(OutboxStatus.PUBLISHED, OutboxStatus.PENDING)).isFalse();
-		assertThat(OutboxStateMachine.canTransition(OutboxStatus.PUBLISHED, OutboxStatus.FAILED)).isFalse();
-		assertThat(OutboxStateMachine.canTransition(OutboxStatus.FAILED, OutboxStatus.PUBLISHED)).isFalse();
+		assertThat(OutboxEvent.canTransition(OutboxStatus.PUBLISHED, OutboxStatus.PENDING)).isFalse();
+		assertThat(OutboxEvent.canTransition(OutboxStatus.PUBLISHED, OutboxStatus.FAILED)).isFalse();
+		assertThat(OutboxEvent.canTransition(OutboxStatus.FAILED, OutboxStatus.PUBLISHED)).isFalse();
 
-		assertThat(OutboxStateMachine.canReplay(OutboxStatus.FAILED)).isTrue();
-		assertThat(OutboxStateMachine.canReplay(OutboxStatus.PENDING)).isFalse();
-		assertThat(OutboxStateMachine.canReplay(OutboxStatus.PUBLISHED)).isFalse();
+		assertThat(OutboxEvent.canReplay(OutboxStatus.FAILED)).isTrue();
+		assertThat(OutboxEvent.canReplay(OutboxStatus.PENDING)).isFalse();
+		assertThat(OutboxEvent.canReplay(OutboxStatus.PUBLISHED)).isFalse();
 	}
 
 	@Test
 	void movesToFailedOnlyAfterAttemptsAreExhausted() {
-		assertThat(OutboxStateMachine.afterFailure(1, 3)).isEqualTo(OutboxStatus.PENDING);
-		assertThat(OutboxStateMachine.afterFailure(2, 3)).isEqualTo(OutboxStatus.PENDING);
-		assertThat(OutboxStateMachine.afterFailure(3, 3)).isEqualTo(OutboxStatus.FAILED);
-		assertThat(OutboxStateMachine.afterFailure(4, 3)).isEqualTo(OutboxStatus.FAILED);
+		assertThat(OutboxEvent.afterFailure(1, 3)).isEqualTo(OutboxStatus.PENDING);
+		assertThat(OutboxEvent.afterFailure(2, 3)).isEqualTo(OutboxStatus.PENDING);
+		assertThat(OutboxEvent.afterFailure(3, 3)).isEqualTo(OutboxStatus.FAILED);
+		assertThat(OutboxEvent.afterFailure(4, 3)).isEqualTo(OutboxStatus.FAILED);
 	}
 
 	@Test
@@ -50,17 +50,17 @@ class OutboxStateMachineTest {
 		assertThat(failed.getLastError()).isNull();
 		assertThat(failed.getNextAttemptAt()).isNotNull();
 
-		assertThatThrownBy(failed::replay).isInstanceOf(OutboxStateException.class)
+		assertThatThrownBy(failed::replay).isInstanceOf(OutboxEvent.StateException.class)
 			.satisfies((ex) -> {
-				OutboxStateException stateEx = (OutboxStateException) ex;
+				OutboxEvent.StateException stateEx = (OutboxEvent.StateException) ex;
 				assertThat(stateEx.getCurrentStatus()).isEqualTo(OutboxStatus.PENDING);
 				assertThat(stateEx.getTargetStatus()).isEqualTo(OutboxStatus.PENDING);
 			});
 
 		failed.markPublished();
-		assertThatThrownBy(failed::replay).isInstanceOf(OutboxStateException.class)
+		assertThatThrownBy(failed::replay).isInstanceOf(OutboxEvent.StateException.class)
 			.satisfies((ex) -> {
-				OutboxStateException stateEx = (OutboxStateException) ex;
+				OutboxEvent.StateException stateEx = (OutboxEvent.StateException) ex;
 				assertThat(stateEx.getCurrentStatus()).isEqualTo(OutboxStatus.PUBLISHED);
 				assertThat(stateEx.getTargetStatus()).isEqualTo(OutboxStatus.PENDING);
 			});

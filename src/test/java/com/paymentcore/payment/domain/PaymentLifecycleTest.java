@@ -46,7 +46,7 @@ class PaymentLifecycleTest {
 	void refusesATransitionFromAStatusThatDoesNotAllowIt() {
 		Payment payment = initiatedPayment();
 
-		assertThatThrownBy(() -> payment.apply(PaymentAction.CAPTURE)).isInstanceOf(PaymentStateException.class)
+		assertThatThrownBy(() -> payment.apply(PaymentAction.CAPTURE)).isInstanceOf(Payment.StateException.class)
 			.hasMessageContaining("CAPTURE")
 			.hasMessageContaining("INITIATED");
 	}
@@ -55,7 +55,7 @@ class PaymentLifecycleTest {
 	void treatsARepeatOfTheReachedStatusAsAReplayInsteadOfAnError() {
 		Payment payment = paymentIn(PaymentStatus.AUTHORIZED);
 
-		assertThat(payment.apply(PaymentAction.AUTHORIZE)).isEqualTo(PaymentTransitionOutcome.REPLAYED);
+		assertThat(payment.apply(PaymentAction.AUTHORIZE)).isEqualTo(Payment.TransitionOutcome.REPLAYED);
 		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.AUTHORIZED);
 	}
 

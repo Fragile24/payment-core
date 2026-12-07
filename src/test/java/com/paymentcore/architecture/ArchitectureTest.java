@@ -67,14 +67,15 @@ class ArchitectureTest {
 		.should()
 		.dependOnClassesThat()
 		.resideInAnyPackage("com.paymentcore.payment..", "com.paymentcore.ledger..",
-				"com.paymentcore.reconciliation..");
+				"com.paymentcore.reconciliation..", "com.paymentcore.dlq..", "com.paymentcore.retention..");
 
 	@ArchTest
 	static final ArchRule paymentDoesNotDependOnDownstreamModules = noClasses().that()
 		.resideInAPackage("com.paymentcore.payment..")
 		.should()
 		.dependOnClassesThat()
-		.resideInAnyPackage("com.paymentcore.ledger..", "com.paymentcore.reconciliation..");
+		.resideInAnyPackage("com.paymentcore.ledger..", "com.paymentcore.reconciliation..", "com.paymentcore.dlq..",
+				"com.paymentcore.retention..");
 
 	@ArchTest
 	static final ArchRule ledgerOnlyDependsOnThePublishedEventContract = noClasses().that()
@@ -90,14 +91,15 @@ class ArchitectureTest {
 		.resideInAPackage("com.paymentcore.ledger..")
 		.should()
 		.dependOnClassesThat()
-		.resideInAPackage("com.paymentcore.reconciliation..");
+		.resideInAnyPackage("com.paymentcore.reconciliation..", "com.paymentcore.dlq..",
+				"com.paymentcore.retention..");
 
 	@ArchTest
 	static final ArchRule reconciliationDoesNotDependOnThePaymentModule = noClasses().that()
 		.resideInAPackage("com.paymentcore.reconciliation..")
 		.should()
 		.dependOnClassesThat()
-		.resideInAPackage("com.paymentcore.payment..");
+		.resideInAnyPackage("com.paymentcore.payment..", "com.paymentcore.dlq..", "com.paymentcore.retention..");
 
 	@ArchTest
 	static final ArchRule reconciliationDoesNotDependOnWeb = noClasses().that()
@@ -105,6 +107,24 @@ class ArchitectureTest {
 		.should()
 		.dependOnClassesThat()
 		.resideInAnyPackage("com.paymentcore.payment.api..", "com.paymentcore.common.observability..");
+
+	@ArchTest
+	static final ArchRule dlqOnlyDependsOnPublishedEventContract = noClasses().that()
+		.resideInAPackage("com.paymentcore.dlq..")
+		.should()
+		.dependOnClassesThat()
+		.resideInAnyPackage("com.paymentcore.payment.api..", "com.paymentcore.payment.service..",
+				"com.paymentcore.payment.repository..", "com.paymentcore.payment.outbox..",
+				"com.paymentcore.payment.dto..", "com.paymentcore.payment.domain..", "com.paymentcore.ledger..",
+				"com.paymentcore.reconciliation..", "com.paymentcore.retention..");
+
+	@ArchTest
+	static final ArchRule retentionDoesNotDependOnOtherFeatureModules = noClasses().that()
+		.resideInAPackage("com.paymentcore.retention..")
+		.should()
+		.dependOnClassesThat()
+		.resideInAnyPackage("com.paymentcore.payment..", "com.paymentcore.ledger..",
+				"com.paymentcore.reconciliation..", "com.paymentcore.dlq..");
 
 	@ArchTest
 	static final ArchRule controllersAreNamedAsControllers = classes().that()

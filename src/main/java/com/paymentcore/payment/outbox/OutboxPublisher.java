@@ -2,23 +2,19 @@ package com.paymentcore.payment.outbox;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.time.Duration;
 import java.util.Locale;
 import java.util.UUID;
 
 /**
- * Publishes one outbox row and moves it through the explicit outbox state
- * machine. The row is locked so concurrent dispatchers cannot publish it twice.
- *
- * <p>The publish is only considered successful once RabbitMQ confirms the
- * message ({@link ConfirmedMessagePublisher}), so {@code PUBLISHED} now means
- * "broker acknowledged", not "written to the socket". The row lock is held for
- * the confirm round trip; the wait is bounded by
- * {@code app.outbox.confirm-timeout}.</p>
+ * Publishes one row-locked outbox event and advances its delivery state machine.
  */
 @Service
 public class OutboxPublisher {
@@ -52,36 +48,44 @@ public class OutboxPublisher {
 		try {
 			messagePublisher.publish(event);
 			event.markPublished();
-			metrics.recordConfirmed(elapsedSince(startedAt));
+			metrics.recordConfirmed(Duration.ofNanos(System.nanoTime() - startedAt));
 			log.info("Outbox event published outboxId={} eventType={} aggregateId={}", event.getId(),
 					event.getEventType(), event.getAggregateId());
 		}
 		catch (RuntimeException ex) {
-			event.recordFailure(describe(ex), properties.maxAttempts(), properties.retryDelay());
-			metrics.recordFailed(failureReason(ex), elapsedSince(startedAt));
+			event.recordFailure(ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName(),
+					properties.maxAttempts(), properties.retryDelay());
+			String reason = ex instanceof ConfirmedMessagePublisher.PublishException publishEx
+					? publishEx.getReason().name().toLowerCase(Locale.ROOT) : "unexpected";
+			metrics.recordFailed(reason, Duration.ofNanos(System.nanoTime() - startedAt));
 			log.warn("Outbox publish failed outboxId={} attempts={} status={}", event.getId(), event.getAttempts(),
 					event.getStatus(), ex);
 		}
 	}
 
-	private String describe(RuntimeException ex) {
-		String message = ex.getMessage();
-		return message != null ? message : ex.getClass().getSimpleName();
+	public record Created(UUID outboxEventId) {
 	}
 
-	/**
-	 * Failure reason tag. Publish outcomes arrive as
-	 * {@link OutboxPublishException} with a reason; anything else escaped the
-	 * publisher unexpectedly and is tagged as such instead of being blamed on the
-	 * broker.
-	 */
-	private static String failureReason(RuntimeException ex) {
-		return ex instanceof OutboxPublishException publishException
-				? publishException.getReason().name().toLowerCase(Locale.ROOT) : "unexpected";
-	}
+	@Component
+	static class ImmediateDispatcher {
 
-	private static Duration elapsedSince(long startedAtNanos) {
-		return Duration.ofNanos(System.nanoTime() - startedAtNanos);
+		private final OutboxPublisher outboxPublisher;
+
+		ImmediateDispatcher(OutboxPublisher outboxPublisher) {
+			this.outboxPublisher = outboxPublisher;
+		}
+
+		@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+		public void onOutboxEventCreated(Created event) {
+			try {
+				outboxPublisher.publish(event.outboxEventId());
+			}
+			catch (RuntimeException ex) {
+				log.warn("Immediate outbox dispatch failed outboxId={}; scheduler will retry", event.outboxEventId(),
+						ex);
+			}
+		}
+
 	}
 
 }

@@ -1,11 +1,36 @@
 package com.paymentcore.ledger;
 
 import com.paymentcore.common.api.PageResponse;
+import com.paymentcore.payment.event.PaymentCreatedEvent;
+import com.paymentcore.payment.event.PaymentEventHeaders;
+import com.paymentcore.payment.event.PaymentEventType;
+import com.paymentcore.payment.event.PaymentStatusChangedEvent;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.amqp.rabbit.config.RetryInterceptorBuilder;
+import org.springframework.amqp.rabbit.config.SimpleRabbitListenerContainerFactory;
+import org.springframework.amqp.rabbit.connection.ConnectionFactory;
+import org.springframework.amqp.rabbit.retry.RejectAndDontRequeueRecoverer;
+import org.springframework.amqp.support.converter.JacksonJsonMessageConverter;
+import org.springframework.amqp.support.converter.MessageConverter;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Component;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -13,14 +38,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * SQL writes and reads for the {@code payment_projection} read model.
- *
- * <p>The upsert is a single statement, not "select then insert or update". That
- * matters for two reasons: concurrent consumer instances cannot interleave
- * between the read and the write, and the {@code WHERE} clause implements the
- * ordering rule atomically — a delivery whose aggregate version is not newer
- * than the stored one is ignored, no matter how many times it arrives or in
- * which order.</p>
+ * SQL reads/writes and RabbitMQ consumer for the {@code payment_projection} read model.
  */
 @Repository
 public class PaymentProjectionStore {
@@ -36,22 +54,11 @@ public class PaymentProjectionStore {
 			    updated_at = now()
 			""";
 
-	/**
-	 * The consumer path: a delivery never moves the projection backwards.
-	 */
 	private static final String APPLY = UPSERT + "WHERE payment_projection.version < excluded.version";
 
-	/**
-	 * The repair path: the source of truth wins, even if the projection was
-	 * corrupted with a bogus version. The version is reset to the source version,
-	 * so stale event deliveries are ignored again afterwards.
-	 */
-	private static final String OVERWRITE = UPSERT;
-
-	private static final RowMapper<PaymentProjectionView> VIEW_ROW_MAPPER = (rs,
-			rowNum) -> new PaymentProjectionView(rs.getObject("payment_id", UUID.class), rs.getString("status"),
-					rs.getBigDecimal("amount"), rs.getString("currency"), rs.getLong("version"),
-					rs.getTimestamp("updated_at").toInstant());
+	private static final RowMapper<View> VIEW_ROW_MAPPER = (rs, rowNum) -> new View(
+			rs.getObject("payment_id", UUID.class), rs.getString("status"), rs.getBigDecimal("amount"),
+			rs.getString("currency"), rs.getLong("version"), rs.getTimestamp("updated_at").toInstant());
 
 	private final JdbcTemplate jdbc;
 
@@ -59,28 +66,30 @@ public class PaymentProjectionStore {
 		this.jdbc = jdbc;
 	}
 
+	public boolean claimEvent(UUID eventId, String consumer) {
+		return jdbc.update("""
+				INSERT INTO processed_events (event_id, consumer, processed_at)
+				VALUES (?, ?, now())
+				ON CONFLICT DO NOTHING
+				""", eventId, consumer) == 1;
+	}
+
 	public void apply(ProjectionRow row) {
 		jdbc.update(APPLY, row.paymentId(), row.status(), row.amount(), row.currency(), row.version());
 	}
 
-	/**
-	 * Rebuilds one projection row from the source of truth, ignoring the version
-	 * guard.
-	 */
 	public void overwrite(ProjectionRow row) {
-		jdbc.update(OVERWRITE, row.paymentId(), row.status(), row.amount(), row.currency(), row.version());
+		jdbc.update(UPSERT, row.paymentId(), row.status(), row.amount(), row.currency(), row.version());
 	}
 
-	public Optional<PaymentProjectionView> findById(UUID paymentId) {
-		List<PaymentProjectionView> rows = jdbc.query("""
+	public Optional<View> findById(UUID paymentId) {
+		return jdbc.query("""
 				SELECT payment_id, status, amount, currency, version, updated_at
-				FROM payment_projection
-				WHERE payment_id = ?
-				""", VIEW_ROW_MAPPER, paymentId);
-		return rows.stream().findFirst();
+				FROM payment_projection WHERE payment_id = ?
+				""", VIEW_ROW_MAPPER, paymentId).stream().findFirst();
 	}
 
-	public PageResponse<PaymentProjectionView> search(PaymentProjectionFilter filter, int page, int size) {
+	public PageResponse<View> search(PaymentProjectionFilter filter, int page, int size) {
 		List<String> predicates = new ArrayList<>();
 		List<Object> params = new ArrayList<>();
 		if (filter.status() != null) {
@@ -117,12 +126,133 @@ public class PaymentProjectionStore {
 		List<Object> pageParams = new ArrayList<>(params);
 		pageParams.add(size);
 		pageParams.add((long) page * size);
-		List<PaymentProjectionView> rows = jdbc.query("""
+		List<View> rows = jdbc.query("""
 				SELECT payment_id, status, amount, currency, version, updated_at
 				FROM payment_projection
 				""" + whereClause + " ORDER BY updated_at DESC, payment_id DESC LIMIT ? OFFSET ?", VIEW_ROW_MAPPER,
 				pageParams.toArray());
 		return PageResponse.of(rows, page, size, total);
+	}
+
+	public record View(UUID paymentId, String status, BigDecimal amount, String currency, long version,
+			Instant updatedAt) {
+	}
+
+	@Configuration
+	static class ConsumerConfiguration {
+
+		@Bean
+		SimpleRabbitListenerContainerFactory ledgerListenerContainerFactory(ConnectionFactory connectionFactory,
+				MessageConverter messageConverter) {
+			SimpleRabbitListenerContainerFactory factory = new SimpleRabbitListenerContainerFactory();
+			factory.setConnectionFactory(connectionFactory);
+			factory.setMessageConverter(messageConverter);
+			factory.setDefaultRequeueRejected(false);
+			factory.setConcurrentConsumers(1);
+			factory.setMaxConcurrentConsumers(4);
+			factory.setPrefetchCount(20);
+			factory.setAdviceChain(RetryInterceptorBuilder.stateless()
+				.maxRetries(2)
+				.backOffOptions(500, 2.0, 5000)
+				.recoverer(new RejectAndDontRequeueRecoverer())
+				.build());
+			return factory;
+		}
+
+		@Bean
+		MessageConverter jsonMessageConverter() {
+			return new JacksonJsonMessageConverter();
+		}
+
+	}
+
+	@Component
+	@ConditionalOnProperty(name = "app.ledger.consumer-enabled", havingValue = "true", matchIfMissing = true)
+	static class Listener {
+
+		private static final Logger log = LoggerFactory.getLogger(Listener.class);
+
+		private static final String CONSUMER_NAME = "payment-projection-v1";
+
+		private static final String EVENTS_METRIC = "payment.projection.events";
+
+		private static final String UNKNOWN_EVENT_TYPE = "UNKNOWN";
+
+		private final PaymentProjectionStore store;
+
+		private final TransactionTemplate transactions;
+
+		private final JsonMapper jsonMapper;
+
+		private final MeterRegistry meterRegistry;
+
+		Listener(PaymentProjectionStore store, TransactionTemplate transactions, JsonMapper jsonMapper,
+				MeterRegistry meterRegistry) {
+			this.store = store;
+			this.transactions = transactions;
+			this.jsonMapper = jsonMapper;
+			this.meterRegistry = meterRegistry;
+		}
+
+		@RabbitListener(queues = "${app.messaging.projection-queue}",
+				containerFactory = "ledgerListenerContainerFactory")
+		public void onPaymentEvent(Message message) {
+			String wireName = message.getMessageProperties().getHeaders().get(PaymentEventHeaders.EVENT_TYPE) instanceof String value
+					? value : null;
+			Optional<PaymentEventType> eventType = PaymentEventType.fromWireName(wireName);
+			try {
+				String messageId = message.getMessageProperties().getMessageId();
+				if (messageId == null || messageId.isBlank()) {
+					throw new IllegalArgumentException("Payment event is missing a message id");
+				}
+				UUID deliveryId = UUID.fromString(messageId);
+				String payload = new String(message.getBody(), StandardCharsets.UTF_8);
+				PaymentEventType type = eventType
+					.orElseThrow(() -> new IllegalArgumentException("Unsupported payment event type: " + wireName));
+				boolean processed = Boolean.TRUE.equals(transactions.execute((status) -> applyEvent(deliveryId, type, payload)));
+				meterRegistry
+					.counter(EVENTS_METRIC, "outcome", processed ? "processed" : "duplicate", "eventType", type.wireName())
+					.increment();
+				if (!processed) {
+					log.info("Duplicate payment event ignored deliveryId={} eventType={}", deliveryId, type.wireName());
+				}
+			}
+			catch (RuntimeException ex) {
+				meterRegistry.counter(EVENTS_METRIC, "outcome", "failed", "eventType",
+						eventType.map(PaymentEventType::wireName).orElse(UNKNOWN_EVENT_TYPE))
+					.increment();
+				log.warn("Payment event processing failed; retrying then dead-lettering eventType={}", wireName, ex);
+				throw ex;
+			}
+		}
+
+		private boolean applyEvent(UUID deliveryId, PaymentEventType eventType, String payload) {
+			if (!store.claimEvent(deliveryId, CONSUMER_NAME)) {
+				return false;
+			}
+			ProjectionRow row = switch (eventType) {
+				case CREATED -> {
+					PaymentCreatedEvent e = read(payload, PaymentCreatedEvent.class);
+					yield new ProjectionRow(e.paymentId(), e.status(), e.amount(), e.currency(), e.paymentVersion());
+				}
+				case STATUS_CHANGED -> {
+					PaymentStatusChangedEvent e = read(payload, PaymentStatusChangedEvent.class);
+					yield new ProjectionRow(e.paymentId(), e.toStatus(), e.amount(), e.currency(), e.paymentVersion());
+				}
+			};
+			store.apply(row);
+			return true;
+		}
+
+		private <T> T read(String payload, Class<T> eventType) {
+			try {
+				return jsonMapper.readValue(payload, eventType);
+			}
+			catch (JacksonException ex) {
+				throw new IllegalStateException("Could not deserialize " + eventType.getSimpleName(), ex);
+			}
+		}
+
 	}
 
 }

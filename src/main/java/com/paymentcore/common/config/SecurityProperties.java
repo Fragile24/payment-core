@@ -7,5 +7,12 @@ import org.springframework.validation.annotation.Validated;
 
 @Validated
 @ConfigurationProperties(prefix = "app.security")
-public record SecurityProperties(@NotNull SecurityMode mode, @NotBlank String opsScope) {
+public record SecurityProperties(@NotNull Mode mode, @NotBlank String opsScope) {
+
+	public enum Mode {
+
+		OPEN, JWT
+
+	}
+
 }

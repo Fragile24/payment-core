@@ -11,7 +11,7 @@ is broken.
 | `GET /actuator/health/liveness` | Process is alive; failure means restart the pod |
 | `GET /actuator/health/readiness` | Process can serve traffic; failure means remove it from rotation |
 | `GET /actuator/health` | Includes the `outbox` contributor (`pending`, `failed`, threshold) |
-| `GET /actuator/prometheus` | Metrics (`payment.*`, `outbox.*`, HTTP, JVM, pools) |
+| `GET /actuator/prometheus` | Metrics (`payment.*`, `outbox.*`, `rate.limit.*`, `dlq.*`, `retention.*`, HTTP, JVM, pools) |
 | Logs | One JSON line per event in `prod`; filter by `requestId` to follow one request |
 
 ## Playbook 1 — Outbox backlog is growing
@@ -57,17 +57,23 @@ detail `pending` climbing, queue `payment.created` not receiving.
 4. If rows exhausted `max-attempts` during the outage (`status='FAILED'`), follow
    playbook 4.
 
-## Playbook 3 — Payment API 5xx
+## Playbook 3 — Payment API 5xx or 429 spikes
 
 1. Correlate by `requestId` from the client error payload:
    ```bash
    # prod logs are JSON; the field is requestId
    ```
 2. `CONCURRENT_MODIFICATION` / `INVALID_PAYMENT_STATE` are 409s by design, not
-   5xx. If 5xx dominates, check database pool saturation
+   5xx. `RATE_LIMIT_EXCEEDED` is a 429 with `Retry-After`, `X-RateLimit-Limit`,
+   and `X-RateLimit-Remaining`.
+3. If `503 RATE_LIMITER_UNAVAILABLE` appears, Redis is unreachable while
+   `RATE_LIMIT_FAILURE_MODE=FAIL_CLOSED`. Check `rate.limit.requests{outcome="fail_closed"}`
+   and Redis health, or switch to `FAIL_OPEN` if payment availability outweighs
+   throttling during the Redis outage.
+4. If 5xx dominates, check database pool saturation
    (`hikari_connections_pending`), then the `timeout`/`connection` outbox reason:
    publishing happens after commit and can slow the request thread.
-3. Confirm the migrations applied: `/actuator/health` includes a `db` check by
+5. Confirm the migrations applied: `/actuator/health` includes a `db` check by
    default; a failed Flyway migration aborts startup, so an old replica typically
    means a bad image, not a bad query.
 
@@ -106,15 +112,25 @@ Rows are kept for inspection; nothing retries them automatically.
 Queues: `payment.created.dlq`, `payment.status-changed.dlq`, `payment.projection.dlq`
 on exchange `payment.events.dlx`.
 
-1. Inspect without consuming:
+1. Inspect queue depths and peek poison messages non-destructively via the DLQ Ops API
+   (requires `SCOPE_payments:ops` in `JWT` mode):
    ```bash
-   rabbitmqctl list_queues name messages
-   # Management UI → Queues → Get messages (Ack mode: Nack/Requeue) to peek
+   curl -s "http://localhost:8080/api/v1/ops/dlq"
+   curl -s "http://localhost:8080/api/v1/ops/dlq/payment.projection.dlq/messages?limit=10"
    ```
+   Peeked messages are nacked with requeue, so nothing is removed. Inspect
+   `firstDeathReason`, `deaths`, `redriveCount`, and `payloadPreview`.
 2. Typical causes: consumer exception, schema mismatch after an event change,
    handler timeout.
-3. After deploying the fix, move messages back with the management UI ("Move
-   messages") or `rabbitmqadmin`, then watch the consumer lag.
+3. After deploying the fix, preview with `dryRun=true`, then redrive a bounded
+   batch back to the source queue (default `target=SOURCE_QUEUE` avoids duplicating
+   into sibling queues; pass `target=EXCHANGE` to republish to `payment.events`):
+   ```bash
+   curl -i -X POST "http://localhost:8080/api/v1/ops/dlq/payment.projection.dlq/redrive?limit=10&dryRun=true"
+   curl -i -X POST "http://localhost:8080/api/v1/ops/dlq/payment.projection.dlq/redrive?limit=10&target=SOURCE_QUEUE"
+   ```
+   Each message is acknowledged from the DLQ only after RabbitMQ confirms the
+   republished copy.
 4. Never purge a DLQ before capturing the payloads; they are evidence.
 
 ## Playbook 6 — Failed deployment / migration
@@ -208,6 +224,25 @@ them. Record whichever path you take in the change ticket.
    Returns `200 OK` with the run summary, or `409 RECONCILIATION_LEASE_HELD` if
    another instance is currently sweeping.
 
+## Playbook 9 — Table growth & retention cleanup
+
+**Signals:** Growing `idempotency_keys`, `processed_events`, or `outbox_events`
+table size; `retention.runs{result="failed"}` or repeated `skipped`.
+
+1. Preview eligible expired rows without deleting:
+   ```bash
+   curl -i -X POST "http://localhost:8080/api/v1/ops/retention/run?dryRun=true"
+   ```
+2. Trigger a bounded, lease-guarded cleanup sweep on demand (deletes expired
+   `idempotency_keys`, `processed_events`, and already-`PUBLISHED` `outbox_events`
+   in `app.retention.batch-size` chunks; `PENDING` and `FAILED` outbox rows are
+   never touched):
+   ```bash
+   curl -i -X POST "http://localhost:8080/api/v1/ops/retention/run?dryRun=false"
+   ```
+3. If `409 RETENTION_LEASE_HELD` persists across intervals, inspect
+   `scheduled_job_lock` for `job_name = 'data-retention'`.
+
 ## Escalation
 
 | Condition | Owner | Action |
@@ -216,6 +251,8 @@ them. Record whichever path you take in the change ticket.
 | `FAILED` rows and no matching deploy | Payments engineer | Inspect payloads, fix consumer/topology |
 | Any DLQ depth > 0 | Consumer owner | Playbook 5 before purging |
 | `reconciliation.runs{result="failed"}` or no completed run for 2 intervals | Payments engineer | Read run `error`, check DB/broker availability |
+| `retention.runs{result="failed"}` or unbounded table growth | Payments engineer | Playbook 9, verify indexes and TTLs |
+| `rate.limit.requests{outcome="fail_closed"}` > 0 | Platform on-call | Playbook 3, check Redis availability |
 | Projection drift keeps reappearing after repair | Payments engineer | Consumer lag + DLQ, then playback |
 | 5xx > 1% for 5 minutes or `payment.created` error rate rising | Service owner | Roll back if a release is adjacent |
 | Suspected data exposure in logs | Security | Rotate, purge, postmortem |
