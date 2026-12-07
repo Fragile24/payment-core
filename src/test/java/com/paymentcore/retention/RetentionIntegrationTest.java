@@ -54,76 +54,14 @@ class RetentionIntegrationTest {
 	@Test
 	void supportsDryRunAndBatchedDeletionWhilePreservingFreshAndUnpublishedRows() throws Exception {
 		Instant now = Instant.now();
-		Instant oldIdem = now.minus(10, ChronoUnit.DAYS);
-		Instant freshIdem = now.minus(1, ChronoUnit.DAYS);
-		Instant oldProcessed = now.minus(45, ChronoUnit.DAYS);
-		Instant freshProcessed = now.minus(5, ChronoUnit.DAYS);
-		Instant oldOutbox = now.minus(20, ChronoUnit.DAYS);
-		Instant freshOutbox = now.minus(2, ChronoUnit.DAYS);
-
 		UUID paymentId = insertPayment(now);
-		// 3 expired idempotency keys (> batchSize=2 to exercise multi-batch deletion) +
-		// 1 fresh
-		for (int i = 0; i < 3; i++) {
-			insertIdempotencyKey(paymentId, "old-idem-" + i, oldIdem.minusSeconds(i));
-		}
-		insertIdempotencyKey(paymentId, "fresh-idem-0", freshIdem);
+		seedThreeExpiredAndOneFreshIdempotencyKey(paymentId, now);
+		seedTwoExpiredAndOneFreshProcessedEvent(now);
+		seedOutboxFixtureWithExpiredFreshPendingAndFailedRows(paymentId, now);
 
-		// 2 expired processed_events + 1 fresh
-		insertProcessedEvent(UUID.randomUUID(), "payment-projection", oldProcessed);
-		insertProcessedEvent(UUID.randomUUID(), "payment-projection", oldProcessed.minusSeconds(10));
-		insertProcessedEvent(UUID.randomUUID(), "payment-projection", freshProcessed);
-
-		// 2 expired PUBLISHED outbox + 1 fresh PUBLISHED + 1 old PENDING + 1 old FAILED
-		insertOutbox(paymentId, "PUBLISHED", oldOutbox, oldOutbox);
-		insertOutbox(paymentId, "PUBLISHED", oldOutbox.minusSeconds(5), oldOutbox.minusSeconds(5));
-		insertOutbox(paymentId, "PUBLISHED", freshOutbox, freshOutbox);
-		insertOutbox(paymentId, "PENDING", oldOutbox, null);
-		insertOutbox(paymentId, "FAILED", oldOutbox, null);
-
-		// 1. Dry run reports exact eligible counts without deleting anything.
-		mockMvc.perform(post("/api/v1/ops/retention/run").param("dryRun", "true"))
-			.andExpect(status().isOk())
-			.andExpect(jsonPath("$.outcome").value("DRY_RUN"))
-			.andExpect(jsonPath("$.dryRun").value(true))
-			.andExpect(jsonPath("$.targets[?(@.target == 'IDEMPOTENCY_KEYS')].eligibleCount").value(3))
-			.andExpect(jsonPath("$.targets[?(@.target == 'IDEMPOTENCY_KEYS')].deletedCount").value(0))
-			.andExpect(jsonPath("$.targets[?(@.target == 'PROCESSED_EVENTS')].eligibleCount").value(2))
-			.andExpect(jsonPath("$.targets[?(@.target == 'PUBLISHED_OUTBOX')].eligibleCount").value(2));
-
-		assertThat(count("idempotency_keys")).isEqualTo(4);
-		assertThat(count("processed_events")).isEqualTo(3);
-		assertThat(count("outbox_events")).isEqualTo(5);
-
-		// 2. Live run deletes expired rows in bounded batches while preserving fresh,
-		// PENDING, and FAILED rows.
-		mockMvc.perform(post("/api/v1/ops/retention/run").param("dryRun", "false"))
-			.andExpect(status().isOk())
-			.andExpect(jsonPath("$.outcome").value("COMPLETED"))
-			.andExpect(jsonPath("$.dryRun").value(false))
-			.andExpect(jsonPath("$.targets[?(@.target == 'IDEMPOTENCY_KEYS')].deletedCount").value(3))
-			.andExpect(jsonPath("$.targets[?(@.target == 'IDEMPOTENCY_KEYS')].batchesExecuted").value(2))
-			.andExpect(jsonPath("$.targets[?(@.target == 'PROCESSED_EVENTS')].deletedCount").value(2))
-			.andExpect(jsonPath("$.targets[?(@.target == 'PUBLISHED_OUTBOX')].deletedCount").value(2));
-
-		assertThat(count("idempotency_keys")).isEqualTo(1);
-		assertThat(count("processed_events")).isEqualTo(1);
-		assertThat(count("outbox_events")).isEqualTo(3); // 1 fresh PUBLISHED + 1 old PENDING + 1 old FAILED
-		assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE status IN ('PENDING', 'FAILED')",
-				Integer.class))
-			.isEqualTo(2);
-
-		// 3. Metrics recorded.
-		assertThat(meterRegistry.get("retention.runs").tag("result", "dry_run").counter().count())
-			.isGreaterThanOrEqualTo(1);
-		assertThat(meterRegistry.get("retention.runs").tag("result", "completed").counter().count())
-			.isGreaterThanOrEqualTo(1);
-		assertThat(meterRegistry.get("retention.deleted").tag("target", "idempotency_keys").counter().count())
-			.isGreaterThanOrEqualTo(3);
-		assertThat(meterRegistry.get("retention.deleted").tag("target", "processed_events").counter().count())
-			.isGreaterThanOrEqualTo(2);
-		assertThat(meterRegistry.get("retention.deleted").tag("target", "published_outbox").counter().count())
-			.isGreaterThanOrEqualTo(2);
+		assertDryRunReportsEligibleWithoutDeleting();
+		assertLiveRunDeletesExpiredInBatchesAndPreservesFreshAndUnpublishedRows();
+		assertRetentionMetricsRecorded();
 	}
 
 	@Test
@@ -141,6 +79,79 @@ class RetentionIntegrationTest {
 			.andExpect(jsonPath("$.code").value("RETENTION_LEASE_HELD"));
 
 		assertThat(meterRegistry.get("retention.runs").tag("result", "skipped").counter().count())
+			.isGreaterThanOrEqualTo(2);
+	}
+
+	private void seedThreeExpiredAndOneFreshIdempotencyKey(UUID paymentId, Instant now) {
+		Instant expiredAt = now.minus(10, ChronoUnit.DAYS);
+		Instant freshAt = now.minus(1, ChronoUnit.DAYS);
+		for (int i = 0; i < 3; i++) {
+			insertIdempotencyKey(paymentId, "old-idem-" + i, expiredAt.minusSeconds(i));
+		}
+		insertIdempotencyKey(paymentId, "fresh-idem-0", freshAt);
+	}
+
+	private void seedTwoExpiredAndOneFreshProcessedEvent(Instant now) {
+		Instant expiredAt = now.minus(45, ChronoUnit.DAYS);
+		Instant freshAt = now.minus(5, ChronoUnit.DAYS);
+		insertProcessedEvent(UUID.randomUUID(), "payment-projection", expiredAt);
+		insertProcessedEvent(UUID.randomUUID(), "payment-projection", expiredAt.minusSeconds(10));
+		insertProcessedEvent(UUID.randomUUID(), "payment-projection", freshAt);
+	}
+
+	private void seedOutboxFixtureWithExpiredFreshPendingAndFailedRows(UUID paymentId, Instant now) {
+		Instant expiredAt = now.minus(20, ChronoUnit.DAYS);
+		Instant freshAt = now.minus(2, ChronoUnit.DAYS);
+		insertOutbox(paymentId, "PUBLISHED", expiredAt, expiredAt);
+		insertOutbox(paymentId, "PUBLISHED", expiredAt.minusSeconds(5), expiredAt.minusSeconds(5));
+		insertOutbox(paymentId, "PUBLISHED", freshAt, freshAt);
+		insertOutbox(paymentId, "PENDING", expiredAt, null);
+		insertOutbox(paymentId, "FAILED", expiredAt, null);
+	}
+
+	private void assertDryRunReportsEligibleWithoutDeleting() throws Exception {
+		mockMvc.perform(post("/api/v1/ops/retention/run").param("dryRun", "true"))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.outcome").value("DRY_RUN"))
+			.andExpect(jsonPath("$.dryRun").value(true))
+			.andExpect(jsonPath("$.targets[?(@.target == 'IDEMPOTENCY_KEYS')].eligibleCount").value(3))
+			.andExpect(jsonPath("$.targets[?(@.target == 'IDEMPOTENCY_KEYS')].deletedCount").value(0))
+			.andExpect(jsonPath("$.targets[?(@.target == 'PROCESSED_EVENTS')].eligibleCount").value(2))
+			.andExpect(jsonPath("$.targets[?(@.target == 'PUBLISHED_OUTBOX')].eligibleCount").value(2));
+
+		assertThat(count("idempotency_keys")).isEqualTo(4);
+		assertThat(count("processed_events")).isEqualTo(3);
+		assertThat(count("outbox_events")).isEqualTo(5);
+	}
+
+	private void assertLiveRunDeletesExpiredInBatchesAndPreservesFreshAndUnpublishedRows() throws Exception {
+		mockMvc.perform(post("/api/v1/ops/retention/run").param("dryRun", "false"))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.outcome").value("COMPLETED"))
+			.andExpect(jsonPath("$.dryRun").value(false))
+			.andExpect(jsonPath("$.targets[?(@.target == 'IDEMPOTENCY_KEYS')].deletedCount").value(3))
+			.andExpect(jsonPath("$.targets[?(@.target == 'IDEMPOTENCY_KEYS')].batchesExecuted").value(2))
+			.andExpect(jsonPath("$.targets[?(@.target == 'PROCESSED_EVENTS')].deletedCount").value(2))
+			.andExpect(jsonPath("$.targets[?(@.target == 'PUBLISHED_OUTBOX')].deletedCount").value(2));
+
+		assertThat(count("idempotency_keys")).isEqualTo(1);
+		assertThat(count("processed_events")).isEqualTo(1);
+		assertThat(count("outbox_events")).isEqualTo(3);
+		assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE status IN ('PENDING', 'FAILED')",
+				Integer.class))
+			.isEqualTo(2);
+	}
+
+	private void assertRetentionMetricsRecorded() {
+		assertThat(meterRegistry.get("retention.runs").tag("result", "dry_run").counter().count())
+			.isGreaterThanOrEqualTo(1);
+		assertThat(meterRegistry.get("retention.runs").tag("result", "completed").counter().count())
+			.isGreaterThanOrEqualTo(1);
+		assertThat(meterRegistry.get("retention.deleted").tag("target", "idempotency_keys").counter().count())
+			.isGreaterThanOrEqualTo(3);
+		assertThat(meterRegistry.get("retention.deleted").tag("target", "processed_events").counter().count())
+			.isGreaterThanOrEqualTo(2);
+		assertThat(meterRegistry.get("retention.deleted").tag("target", "published_outbox").counter().count())
 			.isGreaterThanOrEqualTo(2);
 	}
 

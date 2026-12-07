@@ -61,9 +61,7 @@ class ReconciliationIntegrationTest {
 		assertThat(runLongColumn(firstRun, "repaired")).isEqualTo(1);
 		assertThat(runLongColumn(firstRun, "mismatches")).isEqualTo(1);
 
-		// Corrupt the projection: the next sweep must detect it as STALE and restore
-		// the source state, including the version used for ordering.
-		jdbc.update("UPDATE payment_projection SET status = 'CAPTURED', version = 99 WHERE payment_id = ?", paymentId);
+		corruptProjectionStatusAndVersion(paymentId, "CAPTURED", 99);
 
 		assertThat(reconciliationService.reconcile()).isEqualTo(ReconciliationOutcome.COMPLETED);
 
@@ -73,15 +71,13 @@ class ReconciliationIntegrationTest {
 		assertThat(projectionVersion(paymentId)).isZero();
 		assertThat(countFindings(secondRun, "STALE_PROJECTION")).isEqualTo(1);
 
-		// Third sweep: the payment is consistent again; only the deliberately
-		// unrepairable findings remain.
 		assertThat(reconciliationService.reconcile()).isEqualTo(ReconciliationOutcome.COMPLETED);
 
-		UUID thirdRun = latestRunId();
-		assertThat(countFindings(thirdRun, "STALE_PROJECTION")).isZero();
-		assertThat(countFindings(thirdRun, "MISSING_PROJECTION")).isZero();
-		assertThat(countFindings(thirdRun, "ORPHAN_PROJECTION")).isEqualTo(1);
-		assertThat(runLongColumn(thirdRun, "repaired")).isZero();
+		UUID cleanFollowUpRun = latestRunId();
+		assertThat(countFindings(cleanFollowUpRun, "STALE_PROJECTION")).isZero();
+		assertThat(countFindings(cleanFollowUpRun, "MISSING_PROJECTION")).isZero();
+		assertThat(countFindings(cleanFollowUpRun, "ORPHAN_PROJECTION")).isEqualTo(1);
+		assertThat(runLongColumn(cleanFollowUpRun, "repaired")).isZero();
 	}
 
 	@Test
@@ -89,8 +85,7 @@ class ReconciliationIntegrationTest {
 		UUID paymentId = paymentService.create("reconcile-0002", paymentRequest()).payment().id();
 		assertThat(reconciliationService.reconcile()).isEqualTo(ReconciliationOutcome.COMPLETED);
 
-		// Status agrees with the source, the version does not: still drift.
-		jdbc.update("UPDATE payment_projection SET version = 99 WHERE payment_id = ?", paymentId);
+		corruptProjectionVersionOnly(paymentId, 99);
 
 		assertThat(reconciliationService.reconcile()).isEqualTo(ReconciliationOutcome.COMPLETED);
 
@@ -109,6 +104,15 @@ class ReconciliationIntegrationTest {
 		assertThat(reconciliationService.reconcile()).isEqualTo(ReconciliationOutcome.SKIPPED);
 
 		assertThat(countRuns()).isEqualTo(runsBefore);
+	}
+
+	private void corruptProjectionStatusAndVersion(UUID paymentId, String status, long version) {
+		jdbc.update("UPDATE payment_projection SET status = ?, version = ? WHERE payment_id = ?", status, version,
+				paymentId);
+	}
+
+	private void corruptProjectionVersionOnly(UUID paymentId, long version) {
+		jdbc.update("UPDATE payment_projection SET version = ? WHERE payment_id = ?", version, paymentId);
 	}
 
 	private UUID latestRunId() {

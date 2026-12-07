@@ -100,9 +100,7 @@ class LedgerConsumerIntegrationTest {
 			.findFirst()
 			.orElseThrow();
 
-		// Same delivery id as the original publish: the consumer must recognize it.
-		publish(createdEvent.getExchange(), createdEvent.getRoutingKey(), createdEvent.getId(),
-				createdEvent.getEventType(), createdEvent.getPayload());
+		republishWithSameDeliveryId(createdEvent);
 
 		await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(meterRegistry
 			.find("payment.projection.events")
@@ -128,9 +126,7 @@ class LedgerConsumerIntegrationTest {
 		publish(messaging.exchange(), messaging.createdRoutingKey(), UUID.randomUUID(),
 				PaymentEventType.CREATED.wireName(), jsonMapper.writeValueAsString(older));
 
-		// Give the consumer time to (incorrectly) apply the older event.
-		await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(2)).untilAsserted(
-				() -> assertProjectionVersion(paymentId, "AUTHORIZED", 1));
+		assertProjectionRemainsUnchangedFor(paymentId, "AUTHORIZED", 1, Duration.ofSeconds(1));
 	}
 
 	@Test
@@ -145,6 +141,10 @@ class LedgerConsumerIntegrationTest {
 		assertThat(new String(deadLettered.getBody(), StandardCharsets.UTF_8)).isEqualTo(poisonPayload);
 	}
 
+	private void republishWithSameDeliveryId(OutboxEvent event) {
+		publish(event.getExchange(), event.getRoutingKey(), event.getId(), event.getEventType(), event.getPayload());
+	}
+
 	private void publish(String exchange, String routingKey, UUID deliveryId, String eventType, String payload) {
 		Message message = MessageBuilder.withBody(payload.getBytes(StandardCharsets.UTF_8))
 			.setContentType(MessageProperties.CONTENT_TYPE_JSON)
@@ -156,6 +156,13 @@ class LedgerConsumerIntegrationTest {
 
 	private void awaitProjection(UUID paymentId, String status, long minimumVersion) {
 		await().atMost(Duration.ofSeconds(15))
+			.untilAsserted(() -> assertProjectionVersion(paymentId, status, minimumVersion));
+	}
+
+	private void assertProjectionRemainsUnchangedFor(UUID paymentId, String status, long minimumVersion,
+			Duration observationWindow) {
+		await().during(observationWindow)
+			.atMost(observationWindow.plusSeconds(1))
 			.untilAsserted(() -> assertProjectionVersion(paymentId, status, minimumVersion));
 	}
 

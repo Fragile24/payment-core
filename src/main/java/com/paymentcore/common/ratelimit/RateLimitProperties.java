@@ -1,5 +1,6 @@
 package com.paymentcore.common.ratelimit;
 
+import com.paymentcore.common.validation.Durations;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -14,9 +15,7 @@ public record RateLimitProperties(boolean enabled, @Min(1) int capacity, @Min(1)
 		@NotNull Duration refillPeriod, @NotNull FailureMode failureMode, @NotBlank String keyPrefix) {
 
 	public RateLimitProperties {
-		if (refillPeriod != null && refillPeriod.toMillis() < 1) {
-			throw new IllegalArgumentException("app.rate-limit.refill-period must be at least 1ms");
-		}
+		Durations.requireAtLeastOneMillis(refillPeriod, "app.rate-limit.refill-period");
 	}
 
 	public enum FailureMode {

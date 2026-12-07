@@ -80,19 +80,10 @@ public class PaymentService {
 			return result;
 		}
 
-		for (int attempt = 1;; attempt++) {
-			try {
-				CreationResult result = transactions.execute((status) -> createOrReplay(normalized));
-				idempotencyCache.put(normalized, result.payment());
-				metrics.recordCreated(result.outcome());
-				return result;
-			}
-			catch (DataIntegrityViolationException ex) {
-				if (attempt == MAX_CREATE_ATTEMPTS) {
-					throw ex;
-				}
-			}
-		}
+		CreationResult result = createOrReplayHandlingInsertRace(normalized);
+		idempotencyCache.put(normalized, result.payment());
+		metrics.recordCreated(result.outcome());
+		return result;
 	}
 
 	public TransitionResult transition(UUID paymentId, PaymentAction action) {
@@ -114,37 +105,59 @@ public class PaymentService {
 	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public List<PaymentResponse.Audit> getAuditTrail(UUID paymentId) {
 		List<PaymentResponse.Audit> entries = auditLogs.findAuditEntriesByPaymentId(paymentId);
-		if (entries.isEmpty() && !payments.existsById(paymentId)) {
+		if (!entries.isEmpty()) {
+			return entries;
+		}
+		if (!payments.existsById(paymentId)) {
 			throw new NotFoundException(paymentId);
 		}
 		return entries;
 	}
 
+	private CreationResult createOrReplayHandlingInsertRace(Normalized normalized) {
+		for (int attempt = 1;; attempt++) {
+			try {
+				return transactions.execute((status) -> createOrReplay(normalized));
+			}
+			catch (DataIntegrityViolationException ex) {
+				if (attempt == MAX_CREATE_ATTEMPTS) {
+					throw ex;
+				}
+			}
+		}
+	}
+
 	private CreationResult createOrReplay(Normalized request) {
-		IdempotencyRecordRepository.ReplaySnapshot existing = idempotencyRecords
-			.findProjectedByIdempotencyKey(request.idempotencyKey())
-			.orElse(null);
-		if (existing != null) {
+		return replayIfAlreadyRecorded(request).orElseGet(() -> initiateAndRecordNewPayment(request));
+	}
+
+	private Optional<CreationResult> replayIfAlreadyRecorded(Normalized request) {
+		return idempotencyRecords.findProjectedByIdempotencyKey(request.idempotencyKey()).map((existing) -> {
 			if (!existing.getRequestHash().equals(request.requestHash())) {
 				throw new IdempotencyConflictException(request.idempotencyKey());
 			}
-			return new CreationResult(readSnapshot(request.idempotencyKey(), existing.getResponseBody()),
-					CreationOutcome.REPLAYED);
-		}
+			PaymentResponse snapshot = readSnapshot(request.idempotencyKey(), existing.getResponseBody());
+			return new CreationResult(snapshot, CreationOutcome.REPLAYED);
+		});
+	}
 
+	private CreationResult initiateAndRecordNewPayment(Normalized request) {
 		Payment payment = Payment.initiate(request.amount(), request.currency(), request.merchantReference(),
 				request.description());
-		// Flush parent payment row first so FK children (idempotency_keys, payment_audit_logs)
-		// cannot violate foreign keys even if Hibernate insert reordering is enabled.
-		payments.saveAndFlush(payment);
+		persistParentPaymentBeforeChildren(payment);
 
 		PaymentResponse response = PaymentResponse.from(payment);
 		idempotencyRecords.save(IdempotencyRecord.completed(request.idempotencyKey(), request.requestHash(),
 				payment.getId(), writeSnapshot(response)));
-		writeTrail(PaymentAuditLog.record(payment.getId(), PaymentAuditLog.EventType.PAYMENT_CREATED, null,
-				payment.getStatus(), "Payment initiated via API"),
+		writeTrail(
+				PaymentAuditLog.record(payment.getId(), PaymentAuditLog.EventType.PAYMENT_CREATED, null,
+						payment.getStatus(), "Payment initiated via API"),
 				OutboxEvent.paymentCreated(payment, messagingProperties, jsonMapper));
 		return new CreationResult(response, CreationOutcome.CREATED);
+	}
+
+	private void persistParentPaymentBeforeChildren(Payment payment) {
+		payments.saveAndFlush(payment);
 	}
 
 	private TransitionResult applyTransition(UUID paymentId, PaymentAction action) {
@@ -153,8 +166,9 @@ public class PaymentService {
 		Payment.TransitionOutcome outcome = payment.apply(action);
 		if (outcome == Payment.TransitionOutcome.APPLIED) {
 			payments.saveAndFlush(payment);
-			writeTrail(PaymentAuditLog.record(payment.getId(), PaymentAuditLog.EventType.PAYMENT_STATUS_CHANGED,
-					previousStatus, action.targetStatus(), "Payment " + action.auditLabel() + " via API"),
+			writeTrail(
+					PaymentAuditLog.record(payment.getId(), PaymentAuditLog.EventType.PAYMENT_STATUS_CHANGED,
+							previousStatus, action.targetStatus(), "Payment " + action.auditLabel() + " via API"),
 					OutboxEvent.paymentStatusChanged(payment, previousStatus, messagingProperties, jsonMapper));
 		}
 		return new TransitionResult(PaymentResponse.from(payment), outcome);

@@ -14,14 +14,6 @@ import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noFields;
 import static com.tngtech.archunit.library.dependencies.SlicesRuleDefinition.slices;
 
-/**
- * Executable architecture rules.
- *
- * <p>Reviewed diagrams go stale; tests do not. These rules encode the layering
- * the payment module is allowed to have, so a pull request that makes the
- * domain depend on Spring services or lets a controller reach into a repository
- * fails the build instead of being caught in review.</p>
- */
 @AnalyzeClasses(packages = "com.paymentcore", importOptions = ImportOption.DoNotIncludeTests.class)
 class ArchitectureTest {
 

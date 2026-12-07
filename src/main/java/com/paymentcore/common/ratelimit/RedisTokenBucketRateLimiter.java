@@ -8,12 +8,17 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 
 import java.util.List;
 
-/**
- * Atomic token-bucket rate limiter backed by a Redis Lua script.
- */
 public class RedisTokenBucketRateLimiter {
 
 	private static final Logger log = LoggerFactory.getLogger(RedisTokenBucketRateLimiter.class);
+
+	private static final String REQUESTS_METRIC = "rate.limit.requests";
+
+	private static final int EXPECTED_SCRIPT_RESULT_SIZE = 3;
+
+	private static final long ALLOWED_FLAG = 1L;
+
+	private static final long MILLIS_PER_SECOND = 1000L;
 
 	private static final String TOKEN_BUCKET_LUA = """
 			local key = KEYS[1]
@@ -73,17 +78,12 @@ public class RedisTokenBucketRateLimiter {
 	public Decision tryConsume(String clientKey) {
 		String redisKey = properties.keyPrefix() + clientKey;
 		try {
-			List<?> raw = redis.execute(script, List.of(redisKey), String.valueOf(properties.capacity()),
-					String.valueOf(properties.refillTokens()), String.valueOf(properties.refillPeriod().toMillis()));
-			if (raw == null || raw.size() < 3) {
+			List<?> scriptResult = executeTokenBucketScript(redisKey);
+			if (scriptResult == null || scriptResult.size() < EXPECTED_SCRIPT_RESULT_SIZE) {
 				return handleBackendFailure(new IllegalStateException("Unexpected empty rate-limit script result"));
 			}
-			long allowed = asLong(raw.get(0));
-			long remaining = asLong(raw.get(1));
-			long retryAfterMs = asLong(raw.get(2));
-			Decision decision = allowed == 1L ? Decision.allowed(properties.capacity(), remaining)
-					: Decision.rejected(properties.capacity(), Math.max(1L, (retryAfterMs + 999L) / 1000L));
-			meterRegistry.counter("rate.limit.requests", "outcome", decision.outcome().metricTag()).increment();
+			Decision decision = parseDecision(scriptResult);
+			recordOutcome(decision);
 			return decision;
 		}
 		catch (RuntimeException ex) {
@@ -91,13 +91,34 @@ public class RedisTokenBucketRateLimiter {
 		}
 	}
 
+	private List<?> executeTokenBucketScript(String redisKey) {
+		return redis.execute(script, List.of(redisKey), String.valueOf(properties.capacity()),
+				String.valueOf(properties.refillTokens()), String.valueOf(properties.refillPeriod().toMillis()));
+	}
+
+	private Decision parseDecision(List<?> scriptResult) {
+		boolean allowed = asLong(scriptResult.get(0)) == ALLOWED_FLAG;
+		long remaining = asLong(scriptResult.get(1));
+		long retryAfterMs = asLong(scriptResult.get(2));
+		return allowed ? Decision.allowed(properties.capacity(), remaining)
+				: Decision.rejected(properties.capacity(), ceilingSeconds(retryAfterMs));
+	}
+
 	private Decision handleBackendFailure(RuntimeException ex) {
 		Decision decision = properties.failureMode() == RateLimitProperties.FailureMode.FAIL_CLOSED
 				? Decision.failClosed(properties.capacity()) : Decision.failOpen(properties.capacity());
-		meterRegistry.counter("rate.limit.requests", "outcome", decision.outcome().metricTag()).increment();
+		recordOutcome(decision);
 		log.warn("Redis rate limiter failure mode={} outcome={}: {}", properties.failureMode(), decision.outcome(),
 				ex.getMessage());
 		return decision;
+	}
+
+	private void recordOutcome(Decision decision) {
+		meterRegistry.counter(REQUESTS_METRIC, "outcome", decision.outcome().metricTag()).increment();
+	}
+
+	private static long ceilingSeconds(long millis) {
+		return Math.max(1L, Math.ceilDiv(millis, MILLIS_PER_SECOND));
 	}
 
 	private static long asLong(Object value) {
@@ -120,6 +141,10 @@ public class RedisTokenBucketRateLimiter {
 
 		public boolean permitsRequest() {
 			return this == ALLOWED || this == FAIL_OPEN;
+		}
+
+		public boolean reportsQuotaHeaders() {
+			return this == ALLOWED || this == REJECTED;
 		}
 
 	}

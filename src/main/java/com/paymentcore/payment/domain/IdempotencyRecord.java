@@ -10,19 +10,13 @@ import jakarta.persistence.Table;
 import java.time.Instant;
 import java.util.UUID;
 
-/**
- * Explicit idempotency record.
- *
- * <p>A record with a stored request fingerprint and a response snapshot
- * represents a used idempotency key. The absence of a record is the "unused"
- * state. A matching fingerprint is a replay; a different fingerprint is a
- * conflict.</p>
- */
 @Entity
 @Table(name = "idempotency_keys")
 public class IdempotencyRecord {
 
 	public static final int MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+
+	public static final int SHA_256_HEX_LENGTH = 64;
 
 	@Id
 	@GeneratedValue(strategy = GenerationType.UUID)
@@ -31,8 +25,7 @@ public class IdempotencyRecord {
 	@Column(name = "idempotency_key", nullable = false, unique = true, length = MAX_IDEMPOTENCY_KEY_LENGTH)
 	private String idempotencyKey;
 
-	/** Hex-encoded SHA-256 of the canonical request. */
-	@Column(name = "request_hash", nullable = false, length = 64)
+	@Column(name = "request_hash", nullable = false, length = SHA_256_HEX_LENGTH)
 	private String requestHash;
 
 	@Column(name = "payment_id", nullable = false)
@@ -45,7 +38,6 @@ public class IdempotencyRecord {
 	private Instant createdAt;
 
 	protected IdempotencyRecord() {
-		// Required by JPA.
 	}
 
 	public static IdempotencyRecord completed(String idempotencyKey, String requestHash, UUID paymentId,

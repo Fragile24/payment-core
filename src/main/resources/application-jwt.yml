@@ -1,4 +1,3 @@
-# Activate with SPRING_PROFILES_ACTIVE=jwt and provide OAUTH2_ISSUER_URI.
 spring:
   security:
     oauth2:

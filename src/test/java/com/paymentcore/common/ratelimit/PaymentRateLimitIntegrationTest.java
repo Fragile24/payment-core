@@ -50,13 +50,22 @@ class PaymentRateLimitIntegrationTest {
 
 	@Test
 	void enforcesTokenBucketReturnsProblemDetails429AndSkipsOpsEndpoints() throws Exception {
+		exhaustPaymentRateLimitBucket();
+		assertThrottledPaymentReturnsProblemDetails();
+		assertOperationalAndActuatorEndpointsRemainReachable();
+		assertRateLimitMetricsRecorded();
+	}
+
+	private void exhaustPaymentRateLimitBucket() throws Exception {
 		for (int remaining = 2; remaining >= 0; remaining--) {
 			mockMvc.perform(get("/api/v1/payments"))
 				.andExpect(status().isOk())
 				.andExpect(header().string(PaymentRateLimitFilter.LIMIT_HEADER, "3"))
 				.andExpect(header().string(PaymentRateLimitFilter.REMAINING_HEADER, String.valueOf(remaining)));
 		}
+	}
 
+	private void assertThrottledPaymentReturnsProblemDetails() throws Exception {
 		mockMvc.perform(get("/api/v1/payments").header(RequestIdFilter.HEADER_NAME, "rl-corr-0001"))
 			.andExpect(status().isTooManyRequests())
 			.andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
@@ -69,12 +78,14 @@ class PaymentRateLimitIntegrationTest {
 			.andExpect(jsonPath("$.limit").value(3))
 			.andExpect(jsonPath("$.retryAfterSeconds").isNumber())
 			.andExpect(jsonPath("$.requestId").value("rl-corr-0001"));
+	}
 
-		// Operational and actuator endpoints must remain reachable even when payment
-		// traffic is throttled.
+	private void assertOperationalAndActuatorEndpointsRemainReachable() throws Exception {
 		mockMvc.perform(get("/api/v1/ops/outbox")).andExpect(status().isOk());
 		mockMvc.perform(get("/actuator/health")).andExpect(status().isOk());
+	}
 
+	private void assertRateLimitMetricsRecorded() {
 		assertThat(meterRegistry.get("rate.limit.requests").tag("outcome", "allowed").counter().count())
 			.isGreaterThanOrEqualTo(3);
 		assertThat(meterRegistry.get("rate.limit.requests").tag("outcome", "rejected").counter().count())

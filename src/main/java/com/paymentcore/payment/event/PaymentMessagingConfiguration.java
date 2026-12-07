@@ -1,6 +1,7 @@
 package com.paymentcore.payment.event;
 
 import org.springframework.amqp.core.BindingBuilder;
+import org.springframework.amqp.core.Declarable;
 import org.springframework.amqp.core.Declarables;
 import org.springframework.amqp.core.ExchangeBuilder;
 import org.springframework.amqp.core.Queue;
@@ -9,26 +10,17 @@ import org.springframework.amqp.core.TopicExchange;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-/**
- * Durable RabbitMQ topology for payment events.
- *
- * <p>Every consumer group owns a queue. The publisher only knows the exchange
- * and routing keys; adding or removing a consumer never changes publisher code.
- * {@code payment.projection} is the queue of the in-house projection consumer
- * and receives both event types. The other two queues remain available for
- * other consumers (ledger, notifications, analytics).</p>
- *
- * <p>The main queues are bound to a dead-letter exchange so a consumer that
- * rejects a message (poison payload, repeated processing failure) does not
- * silently lose it. The naming convention is fixed here:
- * {@code <queue>.dlq}, dead-lettered with the original queue name as routing
- * key, which makes the {@code rabbitmqctl list_queues} output easy to read.</p>
- *
- * <p>The publisher side already retries through the outbox; the DLQ covers the
- * consumer side, which the outbox cannot see.</p>
- */
+import java.util.ArrayList;
+import java.util.List;
+
 @Configuration
 public class PaymentMessagingConfiguration {
+
+	private static final String DEAD_LETTER_QUEUE_SUFFIX = ".dlq";
+
+	public static String deadLetterQueueName(String sourceQueue) {
+		return sourceQueue + DEAD_LETTER_QUEUE_SUFFIX;
+	}
 
 	@Bean
 	TopicExchange paymentEventsExchange(MessagingProperties properties) {
@@ -43,46 +35,32 @@ public class PaymentMessagingConfiguration {
 	@Bean
 	Declarables paymentTopology(MessagingProperties properties, TopicExchange paymentEventsExchange,
 			TopicExchange paymentDeadLetterExchange) {
-		Queue createdQueue = deadLetteringQueue(properties.createdQueue(), properties.deadLetterExchange());
-		Queue statusChangedQueue = deadLetteringQueue(properties.statusChangedQueue(),
-				properties.deadLetterExchange());
-		Queue projectionQueue = deadLetteringQueue(properties.projectionQueue(), properties.deadLetterExchange());
-		Queue createdDeadLetterQueue = deadLetterQueue(properties.createdQueue());
-		Queue statusChangedDeadLetterQueue = deadLetterQueue(properties.statusChangedQueue());
-		Queue projectionDeadLetterQueue = deadLetterQueue(properties.projectionQueue());
-
-		return new Declarables(createdQueue, statusChangedQueue, projectionQueue, createdDeadLetterQueue,
-				statusChangedDeadLetterQueue, projectionDeadLetterQueue,
-				BindingBuilder.bind(createdQueue).to(paymentEventsExchange).with(properties.createdRoutingKey()),
-				BindingBuilder.bind(statusChangedQueue)
-					.to(paymentEventsExchange)
-					.with(properties.statusChangedRoutingKey()),
-				BindingBuilder.bind(projectionQueue)
-					.to(paymentEventsExchange)
-					.with(properties.createdRoutingKey()),
-				BindingBuilder.bind(projectionQueue)
-					.to(paymentEventsExchange)
-					.with(properties.statusChangedRoutingKey()),
-				BindingBuilder.bind(createdDeadLetterQueue)
-					.to(paymentDeadLetterExchange)
-					.with(properties.createdQueue()),
-				BindingBuilder.bind(statusChangedDeadLetterQueue)
-					.to(paymentDeadLetterExchange)
-					.with(properties.statusChangedQueue()),
-				BindingBuilder.bind(projectionDeadLetterQueue)
-					.to(paymentDeadLetterExchange)
-					.with(properties.projectionQueue()));
+		List<Declarable> topology = new ArrayList<>();
+		topology.addAll(durableQueueWithDeadLetter(properties.createdQueue(), paymentEventsExchange,
+				paymentDeadLetterExchange, properties.createdRoutingKey()));
+		topology.addAll(durableQueueWithDeadLetter(properties.statusChangedQueue(), paymentEventsExchange,
+				paymentDeadLetterExchange, properties.statusChangedRoutingKey()));
+		topology.addAll(durableQueueWithDeadLetter(properties.projectionQueue(), paymentEventsExchange,
+				paymentDeadLetterExchange, properties.createdRoutingKey(), properties.statusChangedRoutingKey()));
+		return new Declarables(topology);
 	}
 
-	private static Queue deadLetteringQueue(String name, String deadLetterExchange) {
-		return QueueBuilder.durable(name)
-			.deadLetterExchange(deadLetterExchange)
-			.deadLetterRoutingKey(name)
+	private static List<Declarable> durableQueueWithDeadLetter(String queueName, TopicExchange eventsExchange,
+			TopicExchange deadLetterExchange, String... routingKeys) {
+		Queue primaryQueue = QueueBuilder.durable(queueName)
+			.deadLetterExchange(deadLetterExchange.getName())
+			.deadLetterRoutingKey(queueName)
 			.build();
-	}
+		Queue deadLetterQueue = QueueBuilder.durable(deadLetterQueueName(queueName)).build();
 
-	private static Queue deadLetterQueue(String sourceQueue) {
-		return QueueBuilder.durable(sourceQueue + ".dlq").build();
+		List<Declarable> declarables = new ArrayList<>();
+		declarables.add(primaryQueue);
+		declarables.add(deadLetterQueue);
+		for (String routingKey : routingKeys) {
+			declarables.add(BindingBuilder.bind(primaryQueue).to(eventsExchange).with(routingKey));
+		}
+		declarables.add(BindingBuilder.bind(deadLetterQueue).to(deadLetterExchange).with(queueName));
+		return declarables;
 	}
 
 }

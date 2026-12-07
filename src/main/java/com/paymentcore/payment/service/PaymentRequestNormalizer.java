@@ -1,5 +1,6 @@
 package com.paymentcore.payment.service;
 
+import com.paymentcore.common.api.QueryParameters;
 import com.paymentcore.payment.domain.IdempotencyRecord;
 import com.paymentcore.payment.domain.Payment;
 import com.paymentcore.payment.dto.CreatePaymentRequest;
@@ -14,19 +15,22 @@ import java.util.HexFormat;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
-/**
- * Validates, canonicalizes, and length-prefix fingerprints payment creation requests.
- */
 public final class PaymentRequestNormalizer {
 
 	public static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
 
 	private static final int IDEMPOTENCY_KEY_MIN_LENGTH = 8;
 
-	private static final Pattern IDEMPOTENCY_KEY = Pattern.compile("[A-Za-z0-9._:-]{" + IDEMPOTENCY_KEY_MIN_LENGTH + ","
-			+ IdempotencyRecord.MAX_IDEMPOTENCY_KEY_LENGTH + "}");
+	private static final Pattern IDEMPOTENCY_KEY_PATTERN = Pattern.compile("[A-Za-z0-9._:-]{"
+			+ IDEMPOTENCY_KEY_MIN_LENGTH + "," + IdempotencyRecord.MAX_IDEMPOTENCY_KEY_LENGTH + "}");
 
 	private static final String FINGERPRINT_VERSION = "v1";
+
+	private static final String FINGERPRINT_DELIMITER = "|";
+
+	private static final String NULL_PART_MARKER = "-1:";
+
+	private static final String SHA_256_ALGORITHM = "SHA-256";
 
 	private PaymentRequestNormalizer() {
 	}
@@ -39,13 +43,13 @@ public final class PaymentRequestNormalizer {
 
 		BigDecimal amount = requireAmount(request.amount());
 		String currency = requireCurrency(request.currency());
-		String merchantReference = requireLength("merchantReference", trimToNull(request.merchantReference()),
-				Payment.MERCHANT_REFERENCE_MAX_LENGTH);
-		String description = requireLength("description", trimToNull(request.description()),
+		String merchantReference = requireMaxLength("merchantReference",
+				QueryParameters.trimToNull(request.merchantReference()), Payment.MERCHANT_REFERENCE_MAX_LENGTH);
+		String description = requireMaxLength("description", QueryParameters.trimToNull(request.description()),
 				Payment.DESCRIPTION_MAX_LENGTH);
 
 		return new Normalized(key, amount, currency, merchantReference, description,
-				fingerprint(amount, currency, merchantReference, description));
+				computeSha256Fingerprint(amount, currency, merchantReference, description));
 	}
 
 	private static String requireIdempotencyKey(String rawKey) {
@@ -53,7 +57,7 @@ public final class PaymentRequestNormalizer {
 			throw new InvalidRequestException(IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_HEADER + " is required.");
 		}
 		String key = rawKey.trim();
-		if (!IDEMPOTENCY_KEY.matcher(key).matches()) {
+		if (!IDEMPOTENCY_KEY_PATTERN.matcher(key).matches()) {
 			throw new InvalidRequestException(IDEMPOTENCY_KEY_HEADER,
 					IDEMPOTENCY_KEY_HEADER + " must be " + IDEMPOTENCY_KEY_MIN_LENGTH + "-"
 							+ IdempotencyRecord.MAX_IDEMPOTENCY_KEY_LENGTH
@@ -91,19 +95,20 @@ public final class PaymentRequestNormalizer {
 		return currency;
 	}
 
-	private static String requireLength(String field, String value, int maxLength) {
+	private static String requireMaxLength(String field, String value, int maxLength) {
 		if (value != null && value.length() > maxLength) {
 			throw new InvalidRequestException(field, field + " must be at most " + maxLength + " characters.");
 		}
 		return value;
 	}
 
-	private static String fingerprint(BigDecimal amount, String currency, String merchantReference,
+	private static String computeSha256Fingerprint(BigDecimal amount, String currency, String merchantReference,
 			String description) {
-		String canonical = FINGERPRINT_VERSION + "|" + amount.toPlainString() + "|" + currency + "|"
-				+ canonicalPart(merchantReference) + "|" + canonicalPart(description);
+		String canonicalPayload = String.join(FINGERPRINT_DELIMITER, FINGERPRINT_VERSION, amount.toPlainString(),
+				currency, lengthPrefixed(merchantReference), lengthPrefixed(description));
 		try {
-			byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
+			byte[] digest = MessageDigest.getInstance(SHA_256_ALGORITHM)
+				.digest(canonicalPayload.getBytes(StandardCharsets.UTF_8));
 			return HexFormat.of().formatHex(digest);
 		}
 		catch (NoSuchAlgorithmException ex) {
@@ -111,16 +116,8 @@ public final class PaymentRequestNormalizer {
 		}
 	}
 
-	private static String canonicalPart(String value) {
-		return value == null ? "-1:" : value.length() + ":" + value;
-	}
-
-	private static String trimToNull(String value) {
-		if (value == null) {
-			return null;
-		}
-		String trimmed = value.trim();
-		return trimmed.isEmpty() ? null : trimmed;
+	private static String lengthPrefixed(String value) {
+		return value == null ? NULL_PART_MARKER : value.length() + ":" + value;
 	}
 
 	public record Normalized(String idempotencyKey, BigDecimal amount, String currency, String merchantReference,

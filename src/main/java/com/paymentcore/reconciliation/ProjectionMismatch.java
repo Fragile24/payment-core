@@ -7,13 +7,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
-/**
- * One payment whose projection differs from the source of truth.
- *
- * @param expected the values in {@code payments}
- * @param actual the values in {@code payment_projection}, {@code null} when the
- * row does not exist
- */
 public record ProjectionMismatch(ProjectionRow expected, ProjectionRow actual) {
 
 	public ProjectionMismatch {
@@ -40,29 +33,27 @@ public record ProjectionMismatch(ProjectionRow expected, ProjectionRow actual) {
 		return isMissing() ? ReconciliationFindingType.MISSING_PROJECTION : ReconciliationFindingType.STALE_PROJECTION;
 	}
 
-	/**
-	 * Names the columns that actually differ, so a version-only drift is not
-	 * reported as a status mismatch.
-	 */
 	public String details() {
 		if (isMissing()) {
 			return "Projection row does not exist";
 		}
 		List<String> differences = new ArrayList<>();
-		if (!actual.status().equals(expected.status())) {
-			differences.add("status " + actual.status() + " (source " + expected.status() + ")");
-		}
-		if (actual.version() != expected.version()) {
-			differences.add("version " + actual.version() + " (source " + expected.version() + ")");
-		}
-		if (actual.amount().compareTo(expected.amount()) != 0) {
-			differences.add("amount " + actual.amount().toPlainString() + " (source "
-					+ expected.amount().toPlainString() + ")");
-		}
-		if (!actual.currency().equals(expected.currency())) {
-			differences.add("currency " + actual.currency() + " (source " + expected.currency() + ")");
-		}
+		recordDifference(differences, "status", actual.status(), expected.status(),
+				!actual.status().equals(expected.status()));
+		recordDifference(differences, "version", String.valueOf(actual.version()), String.valueOf(expected.version()),
+				actual.version() != expected.version());
+		recordDifference(differences, "amount", actual.amount().toPlainString(), expected.amount().toPlainString(),
+				actual.amount().compareTo(expected.amount()) != 0);
+		recordDifference(differences, "currency", actual.currency(), expected.currency(),
+				!actual.currency().equals(expected.currency()));
 		return "Projection differs from source: " + String.join(", ", differences);
+	}
+
+	private static void recordDifference(List<String> differences, String field, String actualValue,
+			String expectedValue, boolean differs) {
+		if (differs) {
+			differences.add(field + " " + actualValue + " (source " + expectedValue + ")");
+		}
 	}
 
 }

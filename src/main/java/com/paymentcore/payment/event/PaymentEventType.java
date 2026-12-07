@@ -3,13 +3,6 @@ package com.paymentcore.payment.event;
 import java.util.Arrays;
 import java.util.Optional;
 
-/**
- * The event types this service publishes.
- *
- * <p>The wire name is the value stored in {@code outbox_events.event_type} and
- * sent in the {@code eventType} header, so producers and consumers agree on it
- * through this enum instead of through two copies of a string.</p>
- */
 public enum PaymentEventType {
 
 	CREATED("PAYMENT_CREATED"),

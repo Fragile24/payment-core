@@ -2,8 +2,8 @@ package com.paymentcore.payment.api;
 
 import com.paymentcore.common.api.ApiExceptionHandler;
 import com.paymentcore.common.api.PageResponse;
-import com.paymentcore.payment.domain.PaymentAction;
 import com.paymentcore.payment.domain.Payment;
+import com.paymentcore.payment.domain.PaymentAction;
 import com.paymentcore.payment.dto.CreatePaymentRequest;
 import com.paymentcore.payment.dto.PaymentResponse;
 import com.paymentcore.payment.service.PaymentRequestNormalizer;
@@ -41,6 +41,12 @@ import java.util.UUID;
 @Tag(name = "Payments", description = "Create, transition, and inspect payments")
 public class PaymentController {
 
+	private static final String IDEMPOTENT_REPLAYED_HEADER = "Idempotent-Replayed";
+
+	private static final String IDEMPOTENCY_OUTCOME_HEADER = "Idempotency-Outcome";
+
+	private static final String TRANSITION_OUTCOME_HEADER = "Transition-Outcome";
+
 	private final PaymentService paymentService;
 
 	public PaymentController(PaymentService paymentService) {
@@ -58,15 +64,11 @@ public class PaymentController {
 			@RequestHeader(PaymentRequestNormalizer.IDEMPOTENCY_KEY_HEADER) String idempotencyKey,
 			@Valid @RequestBody CreatePaymentRequest request) {
 		PaymentService.CreationResult result = paymentService.create(idempotencyKey, request);
-		URI location = ServletUriComponentsBuilder.fromCurrentRequest()
-			.path("/{paymentId}")
-			.buildAndExpand(result.payment().id())
-			.toUri();
 		boolean replayed = result.outcome() == PaymentService.CreationOutcome.REPLAYED;
 		return ResponseEntity.status(replayed ? HttpStatus.OK : HttpStatus.CREATED)
-			.location(location)
-			.header("Idempotent-Replayed", Boolean.toString(replayed))
-			.header("Idempotency-Outcome", result.outcome().name())
+			.location(paymentLocationUri(result.payment().id()))
+			.header(IDEMPOTENT_REPLAYED_HEADER, Boolean.toString(replayed))
+			.header(IDEMPOTENCY_OUTCOME_HEADER, result.outcome().name())
 			.body(result.payment());
 	}
 
@@ -123,9 +125,16 @@ public class PaymentController {
 		PaymentService.TransitionResult result = paymentService.transition(paymentId, action);
 		boolean replayed = result.outcome() == Payment.TransitionOutcome.REPLAYED;
 		return ResponseEntity.ok()
-			.header("Idempotent-Replayed", Boolean.toString(replayed))
-			.header("Transition-Outcome", result.outcome().name())
+			.header(IDEMPOTENT_REPLAYED_HEADER, Boolean.toString(replayed))
+			.header(TRANSITION_OUTCOME_HEADER, result.outcome().name())
 			.body(result.payment());
+	}
+
+	private static URI paymentLocationUri(UUID paymentId) {
+		return ServletUriComponentsBuilder.fromCurrentRequest()
+			.path("/{paymentId}")
+			.buildAndExpand(paymentId)
+			.toUri();
 	}
 
 	@ExceptionHandler(PaymentService.NotFoundException.class)

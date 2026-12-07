@@ -82,7 +82,7 @@ class DlqOpsIntegrationTest {
 		rabbitTemplate.send(messaging.exchange(), messaging.createdRoutingKey(), poison);
 
 		await().atMost(Duration.ofSeconds(15))
-			.untilAsserted(() -> assertThat(amqpAdmin.getQueueInfo(projectionDlq).getMessageCount()).isEqualTo(1L));
+			.untilAsserted(() -> assertQueueDepth(projectionDlq, 1L));
 
 		mockMvc.perform(get("/api/v1/ops/dlq"))
 			.andExpect(status().isOk())
@@ -104,8 +104,7 @@ class DlqOpsIntegrationTest {
 			.andExpect(jsonPath("$.messages[0].payloadPreview").value(poisonPayload))
 			.andExpect(jsonPath("$.messages[0].payloadTruncated").value(false));
 
-		// Non-destructive peek: the message must remain in the DLQ.
-		assertThat(amqpAdmin.getQueueInfo(projectionDlq).getMessageCount()).isEqualTo(1L);
+		assertQueueDepth(projectionDlq, 1L);
 		assertThat(meterRegistry.get("dlq.inspected").tag("queue", projectionDlq).counter().count())
 			.isGreaterThanOrEqualTo(1);
 	}
@@ -113,68 +112,13 @@ class DlqOpsIntegrationTest {
 	@Test
 	void supportsDryRunAndBoundedConfirmedRedriveToSourceQueueAndExchange() throws Exception {
 		String createdDlq = messaging.createdQueue() + ".dlq";
-		for (int i = 1; i <= 3; i++) {
-			UUID paymentId = UUID.randomUUID();
-			PaymentCreatedEvent event = new PaymentCreatedEvent(UUID.randomUUID(), paymentId, new BigDecimal("15.00"),
-					"USD", "DLQ-REF-" + i, "INITIATED", 0, Instant.now());
-			Message msg = MessageBuilder
-				.withBody(jsonMapper.writeValueAsString(event).getBytes(StandardCharsets.UTF_8))
-				.setContentType(MessageProperties.CONTENT_TYPE_JSON)
-				.setMessageId(UUID.randomUUID().toString())
-				.setHeader(PaymentEventHeaders.EVENT_TYPE, PaymentEventType.CREATED.wireName())
-				.setHeader(PaymentEventHeaders.AGGREGATE_TYPE, "PAYMENT")
-				.setHeader(PaymentEventHeaders.AGGREGATE_ID, paymentId.toString())
-				.build();
-			rabbitTemplate.send(messaging.deadLetterExchange(), messaging.createdQueue(), msg);
-		}
-		await().atMost(Duration.ofSeconds(5))
-			.untilAsserted(() -> assertThat(amqpAdmin.getQueueInfo(createdDlq).getMessageCount()).isEqualTo(3L));
+		seedCreatedDlqMessages(3);
+		await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertQueueDepth(createdDlq, 3L));
 
-		// Dry-run previews bounded batch without moving any messages.
-		mockMvc.perform(post("/api/v1/ops/dlq/{queueName}/redrive", createdDlq).param("limit", "2")
-			.param("dryRun", "true"))
-			.andExpect(status().isOk())
-			.andExpect(jsonPath("$.dryRun").value(true))
-			.andExpect(jsonPath("$.target").value("SOURCE_QUEUE"))
-			.andExpect(jsonPath("$.redrivenCount").value(2))
-			.andExpect(jsonPath("$.messages[0].targetRoutingKey").value(messaging.createdQueue()))
-			.andExpect(jsonPath("$.messages[0].redriveCount").value(1));
-
-		assertThat(amqpAdmin.getQueueInfo(createdDlq).getMessageCount()).isEqualTo(3L);
-		assertThat(amqpAdmin.getQueueInfo(messaging.createdQueue()).getMessageCount()).isEqualTo(0L);
-
-		// Live bounded redrive moves exactly 2 of 3 messages to payment.created.
-		mockMvc.perform(post("/api/v1/ops/dlq/{queueName}/redrive", createdDlq).param("limit", "2"))
-			.andExpect(status().isOk())
-			.andExpect(jsonPath("$.dryRun").value(false))
-			.andExpect(jsonPath("$.redrivenCount").value(2));
-
-		await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
-			assertThat(amqpAdmin.getQueueInfo(createdDlq).getMessageCount()).isEqualTo(1L);
-			assertThat(amqpAdmin.getQueueInfo(messaging.createdQueue()).getMessageCount()).isEqualTo(2L);
-		});
-
-		Message firstRedriven = rabbitTemplate.receive(messaging.createdQueue(), 5000);
-		assertThat(firstRedriven).isNotNull();
-		assertThat(firstRedriven.getMessageProperties().getHeaders().get(DlqOpsService.HEADER_REDRIVE_COUNT))
-			.isEqualTo(1);
-		assertThat(firstRedriven.getMessageProperties().getHeaders().get(DlqOpsService.HEADER_REDRIVEN_FROM))
-			.isEqualTo(createdDlq);
-
-		// Redrive remaining 1 message via EXCHANGE target mode.
-		mockMvc.perform(post("/api/v1/ops/dlq/{queueName}/redrive", createdDlq).param("limit", "5")
-			.param("target", "EXCHANGE"))
-			.andExpect(status().isOk())
-			.andExpect(jsonPath("$.target").value("EXCHANGE"))
-			.andExpect(jsonPath("$.redrivenCount").value(1))
-			.andExpect(jsonPath("$.messages[0].targetExchange").value(messaging.exchange()))
-			.andExpect(jsonPath("$.messages[0].targetRoutingKey").value(messaging.createdRoutingKey()));
-
-		assertThat(amqpAdmin.getQueueInfo(createdDlq).getMessageCount()).isEqualTo(0L);
-		assertThat(meterRegistry.get("dlq.redrive")
-			.tags("queue", createdDlq, "outcome", "redriven")
-			.counter()
-			.count()).isGreaterThanOrEqualTo(3);
+		assertDryRunPreviewsBatchWithoutMovingMessages(createdDlq);
+		assertLiveBoundedRedriveMovesTwoMessagesToSourceQueue(createdDlq);
+		assertRedrivenMessageCarriesAuditHeaders(createdDlq);
+		assertExchangeRedriveMovesRemainingMessage(createdDlq);
 	}
 
 	@Test
@@ -197,6 +141,78 @@ class DlqOpsIntegrationTest {
 			.andExpect(status().isBadRequest())
 			.andExpect(jsonPath("$.code").value("INVALID_PARAMETER"))
 			.andExpect(jsonPath("$.field").value("limit"));
+	}
+
+	private void seedCreatedDlqMessages(int count) {
+		for (int i = 1; i <= count; i++) {
+			UUID paymentId = UUID.randomUUID();
+			PaymentCreatedEvent event = new PaymentCreatedEvent(UUID.randomUUID(), paymentId, new BigDecimal("15.00"),
+					"USD", "DLQ-REF-" + i, "INITIATED", 0, Instant.now());
+			Message message = MessageBuilder
+				.withBody(jsonMapper.writeValueAsString(event).getBytes(StandardCharsets.UTF_8))
+				.setContentType(MessageProperties.CONTENT_TYPE_JSON)
+				.setMessageId(UUID.randomUUID().toString())
+				.setHeader(PaymentEventHeaders.EVENT_TYPE, PaymentEventType.CREATED.wireName())
+				.setHeader(PaymentEventHeaders.AGGREGATE_TYPE, "PAYMENT")
+				.setHeader(PaymentEventHeaders.AGGREGATE_ID, paymentId.toString())
+				.build();
+			rabbitTemplate.send(messaging.deadLetterExchange(), messaging.createdQueue(), message);
+		}
+	}
+
+	private void assertDryRunPreviewsBatchWithoutMovingMessages(String createdDlq) throws Exception {
+		mockMvc.perform(post("/api/v1/ops/dlq/{queueName}/redrive", createdDlq).param("limit", "2")
+			.param("dryRun", "true"))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.dryRun").value(true))
+			.andExpect(jsonPath("$.target").value("SOURCE_QUEUE"))
+			.andExpect(jsonPath("$.redrivenCount").value(2))
+			.andExpect(jsonPath("$.messages[0].targetRoutingKey").value(messaging.createdQueue()))
+			.andExpect(jsonPath("$.messages[0].redriveCount").value(1));
+
+		assertQueueDepth(createdDlq, 3L);
+		assertQueueDepth(messaging.createdQueue(), 0L);
+	}
+
+	private void assertLiveBoundedRedriveMovesTwoMessagesToSourceQueue(String createdDlq) throws Exception {
+		mockMvc.perform(post("/api/v1/ops/dlq/{queueName}/redrive", createdDlq).param("limit", "2"))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.dryRun").value(false))
+			.andExpect(jsonPath("$.redrivenCount").value(2));
+
+		await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+			assertQueueDepth(createdDlq, 1L);
+			assertQueueDepth(messaging.createdQueue(), 2L);
+		});
+	}
+
+	private void assertRedrivenMessageCarriesAuditHeaders(String createdDlq) {
+		Message firstRedriven = rabbitTemplate.receive(messaging.createdQueue(), 5000);
+		assertThat(firstRedriven).isNotNull();
+		assertThat(firstRedriven.getMessageProperties().getHeaders().get(DlqOpsService.HEADER_REDRIVE_COUNT))
+			.isEqualTo(1);
+		assertThat(firstRedriven.getMessageProperties().getHeaders().get(DlqOpsService.HEADER_REDRIVEN_FROM))
+			.isEqualTo(createdDlq);
+	}
+
+	private void assertExchangeRedriveMovesRemainingMessage(String createdDlq) throws Exception {
+		mockMvc.perform(post("/api/v1/ops/dlq/{queueName}/redrive", createdDlq).param("limit", "5")
+			.param("target", "EXCHANGE"))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.target").value("EXCHANGE"))
+			.andExpect(jsonPath("$.redrivenCount").value(1))
+			.andExpect(jsonPath("$.messages[0].targetExchange").value(messaging.exchange()))
+			.andExpect(jsonPath("$.messages[0].targetRoutingKey").value(messaging.createdRoutingKey()));
+
+		assertQueueDepth(createdDlq, 0L);
+		assertThat(meterRegistry.get("dlq.redrive")
+			.tags("queue", createdDlq, "outcome", "redriven")
+			.counter()
+			.count()).isGreaterThanOrEqualTo(3);
+	}
+
+	private void assertQueueDepth(String queueName, long expectedDepth) {
+		assertThat(amqpAdmin.getQueueInfo(queueName).getMessageCount()).isEqualTo(expectedDepth);
 	}
 
 }

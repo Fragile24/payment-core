@@ -11,9 +11,6 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.util.Optional;
 
-/**
- * Best-effort Redis read-through cache for hot idempotency replays.
- */
 @Component
 public class RedisIdempotencyCache {
 
@@ -36,10 +33,41 @@ public class RedisIdempotencyCache {
 	}
 
 	public Optional<PaymentService.CreationResult> lookup(Normalized request) {
-		if (!properties.enabled() || redis == null) {
+		if (isDisabled()) {
 			return Optional.empty();
 		}
-		String redisKey = properties.keyPrefix() + request.idempotencyKey();
+
+		Optional<Entry> cachedEntry = readCachedEntry(cacheKey(request));
+		if (cachedEntry.isEmpty()) {
+			return Optional.empty();
+		}
+
+		Entry entry = cachedEntry.get();
+		if (!entry.requestHash().equals(request.requestHash())) {
+			metrics.recordIdempotencyCache(Outcome.CONFLICT);
+			throw new PaymentService.IdempotencyConflictException(request.idempotencyKey());
+		}
+
+		return deserializeCachedResponse(entry)
+			.map((response) -> new PaymentService.CreationResult(response, PaymentService.CreationOutcome.REPLAYED));
+	}
+
+	public void put(Normalized request, PaymentResponse response) {
+		if (isDisabled()) {
+			return;
+		}
+		try {
+			String responseBody = jsonMapper.writeValueAsString(response);
+			String entryJson = jsonMapper.writeValueAsString(new Entry(request.requestHash(), responseBody));
+			redis.opsForValue().set(cacheKey(request), entryJson, properties.ttl());
+		}
+		catch (RuntimeException ex) {
+			metrics.recordIdempotencyCache(Outcome.ERROR);
+			log.warn("Redis idempotency cache write failed (database commit unaffected): {}", ex.getMessage());
+		}
+	}
+
+	private Optional<Entry> readCachedEntry(String redisKey) {
 		String raw;
 		try {
 			raw = redis.opsForValue().get(redisKey);
@@ -55,25 +83,21 @@ public class RedisIdempotencyCache {
 			return Optional.empty();
 		}
 
-		Entry entry;
 		try {
-			entry = jsonMapper.readValue(raw, Entry.class);
+			return Optional.of(jsonMapper.readValue(raw, Entry.class));
 		}
 		catch (RuntimeException ex) {
 			metrics.recordIdempotencyCache(Outcome.ERROR);
 			log.warn("Corrupted idempotency cache entry; falling back to database: {}", ex.getMessage());
 			return Optional.empty();
 		}
+	}
 
-		if (!entry.requestHash().equals(request.requestHash())) {
-			metrics.recordIdempotencyCache(Outcome.CONFLICT);
-			throw new PaymentService.IdempotencyConflictException(request.idempotencyKey());
-		}
-
+	private Optional<PaymentResponse> deserializeCachedResponse(Entry entry) {
 		try {
 			PaymentResponse response = jsonMapper.readValue(entry.responseBody(), PaymentResponse.class);
 			metrics.recordIdempotencyCache(Outcome.HIT);
-			return Optional.of(new PaymentService.CreationResult(response, PaymentService.CreationOutcome.REPLAYED));
+			return Optional.of(response);
 		}
 		catch (RuntimeException ex) {
 			metrics.recordIdempotencyCache(Outcome.ERROR);
@@ -82,20 +106,12 @@ public class RedisIdempotencyCache {
 		}
 	}
 
-	public void put(Normalized request, PaymentResponse response) {
-		if (!properties.enabled() || redis == null) {
-			return;
-		}
-		String redisKey = properties.keyPrefix() + request.idempotencyKey();
-		try {
-			String responseBody = jsonMapper.writeValueAsString(response);
-			String entryJson = jsonMapper.writeValueAsString(new Entry(request.requestHash(), responseBody));
-			redis.opsForValue().set(redisKey, entryJson, properties.ttl());
-		}
-		catch (RuntimeException ex) {
-			metrics.recordIdempotencyCache(Outcome.ERROR);
-			log.warn("Redis idempotency cache write failed (database commit unaffected): {}", ex.getMessage());
-		}
+	private boolean isDisabled() {
+		return !properties.enabled() || redis == null;
+	}
+
+	private String cacheKey(Normalized request) {
+		return properties.keyPrefix() + request.idempotencyKey();
 	}
 
 	record Entry(String requestHash, String responseBody) {

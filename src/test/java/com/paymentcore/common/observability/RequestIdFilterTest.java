@@ -10,6 +10,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RequestIdFilterTest {
 
@@ -54,19 +55,16 @@ class RequestIdFilterTest {
 	}
 
 	@Test
-	void clearsTheMdcEvenWhenTheChainFails() throws Exception {
+	void propagatesDownstreamFailuresAndStillClearsTheMdc() {
 		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/v1/payments");
 		request.addHeader(RequestIdFilter.HEADER_NAME, "checkout-request-0002");
-		FilterChain chain = (filterRequest, filterResponse) -> {
+		FilterChain failingChain = (filterRequest, filterResponse) -> {
 			throw new IllegalStateException("downstream failure");
 		};
 
-		try {
-			filter.doFilter(request, new MockHttpServletResponse(), chain);
-		}
-		catch (IllegalStateException ex) {
-			// Expected: the filter must not swallow application failures.
-		}
+		assertThatThrownBy(() -> filter.doFilter(request, new MockHttpServletResponse(), failingChain))
+			.isInstanceOf(IllegalStateException.class)
+			.hasMessage("downstream failure");
 
 		assertThat(MDC.get(RequestIdFilter.MDC_KEY)).isNull();
 	}

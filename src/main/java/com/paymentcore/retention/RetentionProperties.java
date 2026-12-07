@@ -1,5 +1,6 @@
 package com.paymentcore.retention;
 
+import com.paymentcore.common.validation.Durations;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
@@ -16,10 +17,10 @@ public record RetentionProperties(boolean enabled, @Min(1000) long intervalMs, @
 		@NotNull Duration lockTtl, boolean dryRun) {
 
 	public RetentionProperties {
-		requireAtLeastOneMilli(idempotencyKeyTtl, "app.retention.idempotency-key-ttl");
-		requireAtLeastOneMilli(processedEventTtl, "app.retention.processed-event-ttl");
-		requireAtLeastOneMilli(publishedOutboxTtl, "app.retention.published-outbox-ttl");
-		requireAtLeastOneMilli(lockTtl, "app.retention.lock-ttl");
+		Durations.requireAtLeastOneMillis(idempotencyKeyTtl, "app.retention.idempotency-key-ttl");
+		Durations.requireAtLeastOneMillis(processedEventTtl, "app.retention.processed-event-ttl");
+		Durations.requireAtLeastOneMillis(publishedOutboxTtl, "app.retention.published-outbox-ttl");
+		Durations.requireAtLeastOneMillis(lockTtl, "app.retention.lock-ttl");
 	}
 
 	public Duration ttlFor(RetentionRunResult.Target target) {
@@ -28,12 +29,6 @@ public record RetentionProperties(boolean enabled, @Min(1000) long intervalMs, @
 			case PROCESSED_EVENTS -> processedEventTtl;
 			case PUBLISHED_OUTBOX -> publishedOutboxTtl;
 		};
-	}
-
-	private static void requireAtLeastOneMilli(Duration value, String name) {
-		if (value != null && value.toMillis() < 1) {
-			throw new IllegalArgumentException(name + " must be at least 1ms");
-		}
 	}
 
 }

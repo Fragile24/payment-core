@@ -18,11 +18,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-/**
- * Verifies the correlation-id contract end to end: the header is echoed, the
- * id is attached to error payloads, and a client cannot smuggle log lines into
- * the log stream through the header.
- */
 @SpringBootTest(properties = "app.reconciliation.enabled=false")
 @AutoConfigureMockMvc
 @Import(TestcontainersConfiguration.class)

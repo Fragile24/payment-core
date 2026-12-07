@@ -11,12 +11,6 @@ import jakarta.validation.constraints.Size;
 
 import java.math.BigDecimal;
 
-/**
- * Payload used to initiate a payment.
- *
- * <p>The annotations reject shape errors at the HTTP edge with field-level
- * messages; the limits they use are the ones the aggregate stores.</p>
- */
 @Schema(description = "Payload used to initiate a payment.")
 public record CreatePaymentRequest(
 

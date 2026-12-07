@@ -2,24 +2,20 @@ package com.paymentcore.payment.outbox;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.stereotype.Component;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.time.Duration;
 import java.util.Locale;
 import java.util.UUID;
 
-/**
- * Publishes one row-locked outbox event and advances its delivery state machine.
- */
 @Service
 public class OutboxPublisher {
 
 	private static final Logger log = LoggerFactory.getLogger(OutboxPublisher.class);
+
+	private static final String UNEXPECTED_FAILURE_REASON = "unexpected";
 
 	private final OutboxEventRepository outboxEvents;
 
@@ -44,48 +40,38 @@ public class OutboxPublisher {
 			return;
 		}
 
-		long startedAt = System.nanoTime();
+		long startedAtNanos = System.nanoTime();
 		try {
 			messagePublisher.publish(event);
 			event.markPublished();
-			metrics.recordConfirmed(Duration.ofNanos(System.nanoTime() - startedAt));
+			metrics.recordConfirmed(elapsedSince(startedAtNanos));
 			log.info("Outbox event published outboxId={} eventType={} aggregateId={}", event.getId(),
 					event.getEventType(), event.getAggregateId());
 		}
 		catch (RuntimeException ex) {
-			event.recordFailure(ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName(),
-					properties.maxAttempts(), properties.retryDelay());
-			String reason = ex instanceof ConfirmedMessagePublisher.PublishException publishEx
-					? publishEx.getReason().name().toLowerCase(Locale.ROOT) : "unexpected";
-			metrics.recordFailed(reason, Duration.ofNanos(System.nanoTime() - startedAt));
+			event.recordFailure(extractErrorMessage(ex), properties.maxAttempts(), properties.retryDelay());
+			metrics.recordFailed(extractFailureReason(ex), elapsedSince(startedAtNanos));
 			log.warn("Outbox publish failed outboxId={} attempts={} status={}", event.getId(), event.getAttempts(),
 					event.getStatus(), ex);
 		}
 	}
 
-	public record Created(UUID outboxEventId) {
+	private static Duration elapsedSince(long startedAtNanos) {
+		return Duration.ofNanos(System.nanoTime() - startedAtNanos);
 	}
 
-	@Component
-	static class ImmediateDispatcher {
+	private static String extractErrorMessage(RuntimeException ex) {
+		return ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+	}
 
-		private final OutboxPublisher outboxPublisher;
-
-		ImmediateDispatcher(OutboxPublisher outboxPublisher) {
-			this.outboxPublisher = outboxPublisher;
+	private static String extractFailureReason(RuntimeException ex) {
+		if (ex instanceof ConfirmedMessagePublisher.PublishException publishEx) {
+			return publishEx.getReason().name().toLowerCase(Locale.ROOT);
 		}
+		return UNEXPECTED_FAILURE_REASON;
+	}
 
-		@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-		public void onOutboxEventCreated(Created event) {
-			try {
-				outboxPublisher.publish(event.outboxEventId());
-			}
-			catch (RuntimeException ex) {
-				log.warn("Immediate outbox dispatch failed outboxId={}; scheduler will retry", event.outboxEventId(),
-						ex);
-			}
-		}
-
+	public record Created(UUID outboxEventId) {
 	}
 
 }

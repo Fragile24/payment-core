@@ -9,10 +9,6 @@ import org.springframework.stereotype.Component;
 import java.util.List;
 import java.util.UUID;
 
-/**
- * Retries pending outbox rows that were not delivered immediately. This is the
- * recovery side of the outbox state machine.
- */
 @Component
 @ConditionalOnProperty(name = "app.outbox.enabled", havingValue = "true", matchIfMissing = true)
 public class OutboxScheduler {
@@ -32,8 +28,8 @@ public class OutboxScheduler {
 
 	@Scheduled(fixedDelayString = "${app.outbox.poll-interval-ms}")
 	public void dispatchPending() {
-		List<UUID> due = outboxEvents.findDueIds(BATCH_SIZE);
-		for (UUID outboxEventId : due) {
+		List<UUID> dueEventIds = outboxEvents.findDueIds(BATCH_SIZE);
+		for (UUID outboxEventId : dueEventIds) {
 			try {
 				outboxPublisher.publish(outboxEventId);
 			}

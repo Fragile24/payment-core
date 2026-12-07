@@ -41,10 +41,7 @@ spring:
     username: ${RABBITMQ_USERNAME:payment}
     password: ${RABBITMQ_PASSWORD:payment}
     connection-timeout: 5s
-    # Broker acknowledgements per message: the outbox only marks a row
-    # PUBLISHED after this confirm arrives.
     publisher-confirm-type: correlated
-    # Unroutable messages must come back to us instead of being dropped.
     publisher-returns: true
     template:
       mandatory: true

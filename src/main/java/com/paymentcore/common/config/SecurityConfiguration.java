@@ -13,6 +13,7 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
 
 import java.util.Locale;
+import java.util.Set;
 
 @Configuration
 @EnableWebSecurity
@@ -20,10 +21,14 @@ public class SecurityConfiguration {
 
 	private static final Logger log = LoggerFactory.getLogger(SecurityConfiguration.class);
 
+	private static final Set<String> PRODUCTION_PROFILE_NAMES = Set.of("prod", "production", "live");
+
 	private static final String[] PUBLIC_ENDPOINTS = { "/actuator/health", "/actuator/health/**", "/actuator/info",
 			"/actuator/prometheus", "/error", "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**" };
 
 	private static final String OPS_ENDPOINTS = "/api/v1/ops/**";
+
+	private static final String SCOPE_AUTHORITY_PREFIX = "SCOPE_";
 
 	private final SecurityProperties properties;
 
@@ -34,13 +39,7 @@ public class SecurityConfiguration {
 
 	public static boolean isProductionProfile(Environment environment) {
 		for (String rawProfile : environment.getActiveProfiles()) {
-			if (rawProfile == null) {
-				continue;
-			}
-			String normalized = rawProfile.trim().toLowerCase(Locale.ROOT);
-			if ("prod".equals(normalized) || "production".equals(normalized) || "live".equals(normalized)
-					|| normalized.startsWith("prod-") || normalized.startsWith("prod_")
-					|| normalized.endsWith("-prod") || normalized.endsWith("_prod")) {
+			if (isProductionProfileName(rawProfile)) {
 				return true;
 			}
 		}
@@ -60,23 +59,38 @@ public class SecurityConfiguration {
 			.sessionManagement((session) -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
 
 		switch (properties.mode()) {
-			case JWT -> http.oauth2ResourceServer((oauth2) -> oauth2.jwt(Customizer.withDefaults()))
-				.authorizeHttpRequests((requests) -> requests.requestMatchers(PUBLIC_ENDPOINTS)
-					.permitAll()
-					.requestMatchers(OPS_ENDPOINTS)
-					.hasAuthority("SCOPE_" + properties.opsScope())
-					.anyRequest()
-					.authenticated());
-			case OPEN -> {
-				log.warn("Security mode is OPEN: payment endpoints are accessible without authentication.");
-				http.authorizeHttpRequests((requests) -> requests.requestMatchers(PUBLIC_ENDPOINTS)
-					.permitAll()
-					.anyRequest()
-					.permitAll());
-			}
+			case JWT -> configureJwtSecurity(http);
+			case OPEN -> configureOpenSecurity(http);
 		}
 
 		return http.build();
+	}
+
+	private void configureJwtSecurity(HttpSecurity http) throws Exception {
+		http.oauth2ResourceServer((oauth2) -> oauth2.jwt(Customizer.withDefaults()))
+			.authorizeHttpRequests((requests) -> requests.requestMatchers(PUBLIC_ENDPOINTS)
+				.permitAll()
+				.requestMatchers(OPS_ENDPOINTS)
+				.hasAuthority(SCOPE_AUTHORITY_PREFIX + properties.opsScope())
+				.anyRequest()
+				.authenticated());
+	}
+
+	private void configureOpenSecurity(HttpSecurity http) throws Exception {
+		log.warn("Security mode is OPEN: payment endpoints are accessible without authentication.");
+		http.authorizeHttpRequests((requests) -> requests.requestMatchers(PUBLIC_ENDPOINTS)
+			.permitAll()
+			.anyRequest()
+			.permitAll());
+	}
+
+	private static boolean isProductionProfileName(String rawProfile) {
+		if (rawProfile == null) {
+			return false;
+		}
+		String normalized = rawProfile.trim().toLowerCase(Locale.ROOT);
+		return PRODUCTION_PROFILE_NAMES.contains(normalized) || normalized.startsWith("prod-")
+				|| normalized.startsWith("prod_") || normalized.endsWith("-prod") || normalized.endsWith("_prod");
 	}
 
 }

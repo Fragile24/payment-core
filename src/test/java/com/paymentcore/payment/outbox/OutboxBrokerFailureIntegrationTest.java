@@ -24,20 +24,6 @@ import java.util.function.BooleanSupplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 
-/**
- * Exercises the failure half of the outbox: the row must stay pending while the
- * broker cannot confirm, and a later retry must publish it once the broker is
- * back.
- *
- * <p>The broker is made unavailable with {@code rabbitmqctl stop_app}. The
- * container keeps running, so the mapped port and the durable queues stay the
- * same; that makes the outage deterministic without recreating the container or
- * re-pointing the application at a new port.</p>
- *
- * <p>The scheduler is effectively disabled for this test class (one hour poll
- * interval) so the test drives {@link OutboxScheduler#dispatchPending()}
- * explicitly instead of racing the background poll.</p>
- */
 @SpringBootTest(properties = { "app.outbox.poll-interval-ms=3600000", "app.outbox.retry-delay=1s",
 		"app.outbox.confirm-timeout=2s", "app.reconciliation.enabled=false" })
 @Import(TestcontainersConfiguration.class)
@@ -85,7 +71,7 @@ class OutboxBrokerFailureIntegrationTest {
 
 	@Test
 	void recordsFailureWhileBrokerIsDownThenPublishesOnRetryAfterRecovery() throws Exception {
-		UUID outboxId = outboxEvents.save(pendingEvent(messaging.createdRoutingKey())).getId();
+		UUID outboxId = outboxEvents.save(schemaCompletePendingEvent(messaging.createdRoutingKey())).getId();
 
 		stopBrokerApplication();
 		try {
@@ -102,9 +88,7 @@ class OutboxBrokerFailureIntegrationTest {
 			startBrokerApplication();
 		}
 
-		// Recovery path: the retry delay has elapsed, so the scheduler must be able
-		// to publish it once the broker confirms again.
-		jdbc.update("UPDATE outbox_events SET next_attempt_at = now() WHERE id = ?", outboxId);
+		markOutboxEventDueForRetryNow(outboxId);
 		outboxScheduler.dispatchPending();
 
 		OutboxEvent published = reload(outboxId);
@@ -121,7 +105,7 @@ class OutboxBrokerFailureIntegrationTest {
 
 	@Test
 	void recordsFailureWhenBrokerReturnsMessageInsteadOfRoutingIt() {
-		UUID outboxId = outboxEvents.save(pendingEvent("payment.unroutable")).getId();
+		UUID outboxId = outboxEvents.save(schemaCompletePendingEvent("payment.unroutable")).getId();
 
 		outboxPublisher.publish(outboxId);
 
@@ -132,16 +116,15 @@ class OutboxBrokerFailureIntegrationTest {
 		assertThat(event.getPublishedAt()).isNull();
 	}
 
+	private void markOutboxEventDueForRetryNow(UUID outboxId) {
+		jdbc.update("UPDATE outbox_events SET next_attempt_at = now() WHERE id = ?", outboxId);
+	}
+
 	private OutboxEvent reload(UUID outboxId) {
 		return outboxEvents.findById(outboxId).orElseThrow();
 	}
 
-	/**
-	 * A routable, schema-complete event: this test is about broker failures, so the
-	 * projection consumer must be able to read the payload rather than
-	 * dead-lettering it.
-	 */
-	private OutboxEvent pendingEvent(String routingKey) {
+	private OutboxEvent schemaCompletePendingEvent(String routingKey) {
 		return OutboxEvent.pending("PAYMENT", UUID.randomUUID(), PaymentEventType.CREATED.wireName(),
 				messaging.exchange(), routingKey,
 				"{\"eventId\":\"" + UUID.randomUUID() + "\",\"paymentId\":\"" + UUID.randomUUID()

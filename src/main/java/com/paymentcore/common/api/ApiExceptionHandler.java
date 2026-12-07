@@ -37,15 +37,9 @@ public class ApiExceptionHandler {
 
 	@ExceptionHandler(MethodArgumentNotValidException.class)
 	ProblemDetail handleValidationFailure(MethodArgumentNotValidException ex, HttpServletRequest request) {
-		Map<String, String> errors = new LinkedHashMap<>();
-		ex.getBindingResult()
-			.getFieldErrors()
-			.forEach((fieldError) -> errors.merge(fieldError.getField(),
-					Objects.requireNonNullElse(fieldError.getDefaultMessage(), "invalid value"),
-					(first, second) -> first + "; " + second));
 		ProblemDetail problem = problem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "Request validation failed",
 				"One or more request fields are invalid.", request);
-		problem.setProperty("errors", errors);
+		problem.setProperty("errors", collectFieldErrors(ex));
 		return problem;
 	}
 
@@ -91,15 +85,33 @@ public class ApiExceptionHandler {
 			HttpServletRequest request) {
 		ProblemDetail problem = ProblemDetail.forStatusAndDetail(status, detail);
 		problem.setTitle(title);
-		problem.setType(URI.create(PROBLEM_TYPE_BASE + code.toLowerCase(Locale.ROOT).replace('_', '-')));
+		problem.setType(problemTypeUri(code));
 		problem.setInstance(URI.create(request.getRequestURI()));
 		problem.setProperty("code", code);
 		problem.setProperty("timestamp", Instant.now());
+		attachRequestIdIfPresent(problem);
+		return problem;
+	}
+
+	private static Map<String, String> collectFieldErrors(MethodArgumentNotValidException ex) {
+		Map<String, String> errors = new LinkedHashMap<>();
+		ex.getBindingResult()
+			.getFieldErrors()
+			.forEach((fieldError) -> errors.merge(fieldError.getField(),
+					Objects.requireNonNullElse(fieldError.getDefaultMessage(), "invalid value"),
+					(first, second) -> first + "; " + second));
+		return errors;
+	}
+
+	private static URI problemTypeUri(String code) {
+		return URI.create(PROBLEM_TYPE_BASE + code.toLowerCase(Locale.ROOT).replace('_', '-'));
+	}
+
+	private static void attachRequestIdIfPresent(ProblemDetail problem) {
 		String requestId = MDC.get(RequestIdFilter.MDC_KEY);
 		if (requestId != null) {
 			problem.setProperty("requestId", requestId);
 		}
-		return problem;
 	}
 
 }

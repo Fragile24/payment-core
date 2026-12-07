@@ -2,18 +2,10 @@ package com.paymentcore.common.ratelimit;
 
 import com.paymentcore.common.api.ApiExceptionHandler;
 import com.paymentcore.common.ratelimit.RedisTokenBucketRateLimiter.Decision;
-import com.paymentcore.common.ratelimit.RedisTokenBucketRateLimiter.Outcome;
-import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.boot.web.servlet.FilterRegistrationBean;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
-import org.springframework.core.Ordered;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -26,10 +18,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 
-/**
- * Enforces Redis-backed token-bucket rate limiting on {@code /api/v1/payments/**}.
- */
 public class PaymentRateLimitFilter extends OncePerRequestFilter {
 
 	public static final String LIMIT_HEADER = "X-RateLimit-Limit";
@@ -51,13 +41,7 @@ public class PaymentRateLimitFilter extends OncePerRequestFilter {
 
 	@Override
 	protected boolean shouldNotFilter(HttpServletRequest request) {
-		String path = request.getRequestURI();
-		String contextPath = request.getContextPath();
-		if (contextPath != null && !contextPath.isEmpty() && !"/".equals(contextPath) && path != null
-				&& (path.equals(contextPath) || path.startsWith(contextPath + "/"))) {
-			path = path.substring(contextPath.length());
-		}
-		return path == null || (!PAYMENTS_PATH.equals(path) && !path.startsWith(PAYMENTS_PREFIX));
+		return !isPaymentsEndpoint(applicationRelativePath(request));
 	}
 
 	@Override
@@ -65,71 +49,81 @@ public class PaymentRateLimitFilter extends OncePerRequestFilter {
 			throws ServletException, IOException {
 		Decision decision = rateLimiter.tryConsume(resolveClientKey(request));
 
-		if (decision.outcome() == Outcome.ALLOWED || decision.outcome() == Outcome.REJECTED) {
-			response.setHeader(LIMIT_HEADER, Long.toString(decision.limit()));
-			response.setHeader(REMAINING_HEADER, Long.toString(decision.remaining()));
+		if (decision.outcome().reportsQuotaHeaders()) {
+			writeQuotaHeaders(response, decision);
 		}
 
-		if (decision.outcome().permitsRequest()) {
-			filterChain.doFilter(request, response);
-			return;
+		switch (decision.outcome()) {
+			case ALLOWED, FAIL_OPEN -> filterChain.doFilter(request, response);
+			case REJECTED -> writeRateLimitExceeded(request, response, decision);
+			case FAIL_CLOSED -> writeRateLimiterUnavailable(request, response);
 		}
+	}
 
-		if (decision.outcome() == Outcome.REJECTED) {
-			response.setHeader(HttpHeaders.RETRY_AFTER, Long.toString(decision.retryAfterSeconds()));
-			ProblemDetail problem = ApiExceptionHandler.problem(HttpStatus.TOO_MANY_REQUESTS, "RATE_LIMIT_EXCEEDED",
-					"Rate limit exceeded",
-					"Too many payment requests. Retry after " + decision.retryAfterSeconds() + " seconds.", request);
-			problem.setProperty("limit", decision.limit());
-			problem.setProperty("retryAfterSeconds", decision.retryAfterSeconds());
-			writeProblem(response, HttpStatus.TOO_MANY_REQUESTS, problem);
-			return;
+	static String resolveClientKey(HttpServletRequest request) {
+		return resolveAuthenticatedPrincipalName()
+			.map((principal) -> "principal:" + principal)
+			.orElseGet(() -> "ip:" + resolveRemoteAddress(request));
+	}
+
+	private static String applicationRelativePath(HttpServletRequest request) {
+		String path = request.getRequestURI();
+		String contextPath = request.getContextPath();
+		if (path == null || contextPath == null || contextPath.isEmpty() || "/".equals(contextPath)) {
+			return path;
 		}
+		if (path.equals(contextPath) || path.startsWith(contextPath + "/")) {
+			return path.substring(contextPath.length());
+		}
+		return path;
+	}
 
+	private static boolean isPaymentsEndpoint(String path) {
+		return path != null && (PAYMENTS_PATH.equals(path) || path.startsWith(PAYMENTS_PREFIX));
+	}
+
+	private static Optional<String> resolveAuthenticatedPrincipalName() {
+		Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+		boolean isNamedUser = authentication != null && authentication.isAuthenticated()
+				&& !(authentication instanceof AnonymousAuthenticationToken) && authentication.getName() != null
+				&& !authentication.getName().isBlank();
+		return isNamedUser ? Optional.of(authentication.getName()) : Optional.empty();
+	}
+
+	private static String resolveRemoteAddress(HttpServletRequest request) {
+		String remoteAddr = request.getRemoteAddr();
+		return remoteAddr != null && !remoteAddr.isBlank() ? remoteAddr : "unknown";
+	}
+
+	private void writeQuotaHeaders(HttpServletResponse response, Decision decision) {
+		response.setHeader(LIMIT_HEADER, Long.toString(decision.limit()));
+		response.setHeader(REMAINING_HEADER, Long.toString(decision.remaining()));
+	}
+
+	private void writeRateLimitExceeded(HttpServletRequest request, HttpServletResponse response, Decision decision)
+			throws IOException {
+		response.setHeader(HttpHeaders.RETRY_AFTER, Long.toString(decision.retryAfterSeconds()));
+		ProblemDetail problem = ApiExceptionHandler.problem(HttpStatus.TOO_MANY_REQUESTS, "RATE_LIMIT_EXCEEDED",
+				"Rate limit exceeded",
+				"Too many payment requests. Retry after " + decision.retryAfterSeconds() + " seconds.", request);
+		problem.setProperty("limit", decision.limit());
+		problem.setProperty("retryAfterSeconds", decision.retryAfterSeconds());
+		writeProblem(response, HttpStatus.TOO_MANY_REQUESTS, problem);
+	}
+
+	private void writeRateLimiterUnavailable(HttpServletRequest request, HttpServletResponse response)
+			throws IOException {
 		ProblemDetail problem = ApiExceptionHandler.problem(HttpStatus.SERVICE_UNAVAILABLE, "RATE_LIMITER_UNAVAILABLE",
-				"Rate limiter unavailable", "Rate limiting backend is temporarily unavailable and policy is FAIL_CLOSED.",
-				request);
+				"Rate limiter unavailable",
+				"Rate limiting backend is temporarily unavailable and policy is FAIL_CLOSED.", request);
 		writeProblem(response, HttpStatus.SERVICE_UNAVAILABLE, problem);
 	}
 
-	private void writeProblem(HttpServletResponse response, HttpStatus status, ProblemDetail problem)
-			throws IOException {
+	private void writeProblem(HttpServletResponse response, HttpStatus status, ProblemDetail problem) throws IOException {
 		response.setStatus(status.value());
 		response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
 		response.setCharacterEncoding(StandardCharsets.UTF_8.name());
 		response.getWriter().write(jsonMapper.writeValueAsString(problem));
-	}
-
-	static String resolveClientKey(HttpServletRequest request) {
-		Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
-		if (authentication != null && authentication.isAuthenticated()
-				&& !(authentication instanceof AnonymousAuthenticationToken) && authentication.getName() != null
-				&& !authentication.getName().isBlank()) {
-			return "principal:" + authentication.getName();
-		}
-		String remoteAddr = request.getRemoteAddr();
-		return "ip:" + (remoteAddr != null && !remoteAddr.isBlank() ? remoteAddr : "unknown");
-	}
-
-	@Configuration
-	@ConditionalOnProperty(name = "app.rate-limit.enabled", havingValue = "true", matchIfMissing = true)
-	static class RateLimitWiring {
-
-		@Bean
-		RedisTokenBucketRateLimiter redisTokenBucketRateLimiter(StringRedisTemplate redis,
-				RateLimitProperties properties, MeterRegistry meterRegistry) {
-			return new RedisTokenBucketRateLimiter(redis, properties, meterRegistry);
-		}
-
-		@Bean
-		FilterRegistrationBean<PaymentRateLimitFilter> paymentRateLimitFilter(RedisTokenBucketRateLimiter rateLimiter,
-				JsonMapper jsonMapper) {
-			FilterRegistrationBean<PaymentRateLimitFilter> registration = new FilterRegistrationBean<>(
-					new PaymentRateLimitFilter(rateLimiter, jsonMapper));
-			registration.setOrder(Ordered.LOWEST_PRECEDENCE - 10);
-			return registration;
-		}
-
 	}
 
 }

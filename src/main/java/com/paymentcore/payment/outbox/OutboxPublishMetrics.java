@@ -5,15 +5,6 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 
-/**
- * Outbox delivery metrics.
- *
- * <p>{@code outbox.publish} counts attempts by result and failure reason, while
- * {@code outbox.publish.duration} measures how long the broker hand-off takes
- * (including the publisher confirm wait). Alerting on a rising failure ratio or
- * on p99 latency near {@code app.outbox.confirm-timeout} catches broker
- * problems before rows pile up.</p>
- */
 @Component
 public class OutboxPublishMetrics {
 

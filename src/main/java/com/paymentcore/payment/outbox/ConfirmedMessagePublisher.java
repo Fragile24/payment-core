@@ -17,9 +17,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-/**
- * Publishes one outbox message and awaits a correlated RabbitMQ broker confirm.
- */
 @Component
 public class ConfirmedMessagePublisher {
 
@@ -34,17 +31,22 @@ public class ConfirmedMessagePublisher {
 
 	public void publish(OutboxEvent event) {
 		CorrelationData correlationData = new CorrelationData("%s:%s".formatted(event.getId(), UUID.randomUUID()));
+		sendToBroker(event, correlationData);
+		CorrelationData.Confirm confirm = receiveBrokerConfirm(event, correlationData);
+		verifyBrokerAcceptedAndRouted(event, correlationData, confirm);
+	}
+
+	private void sendToBroker(OutboxEvent event, CorrelationData correlationData) {
 		try {
-			rabbitTemplate.send(event.getExchange(), event.getRoutingKey(), toMessage(event), correlationData);
+			rabbitTemplate.send(event.getExchange(), event.getRoutingKey(), toAmqpMessage(event), correlationData);
 		}
 		catch (AmqpException ex) {
 			throw new PublishException(PublishException.Reason.CONNECTION,
 					"could not send outboxId=%s: %s".formatted(event.getId(), ex.getMessage()), ex);
 		}
-		awaitConfirmation(event, correlationData);
 	}
 
-	private Message toMessage(OutboxEvent event) {
+	private Message toAmqpMessage(OutboxEvent event) {
 		return MessageBuilder.withBody(event.getPayload().getBytes(StandardCharsets.UTF_8))
 			.setContentType(MessageProperties.CONTENT_TYPE_JSON)
 			.setContentEncoding(StandardCharsets.UTF_8.name())
@@ -56,11 +58,10 @@ public class ConfirmedMessagePublisher {
 			.build();
 	}
 
-	private void awaitConfirmation(OutboxEvent event, CorrelationData correlationData) {
+	private CorrelationData.Confirm receiveBrokerConfirm(OutboxEvent event, CorrelationData correlationData) {
 		Duration confirmTimeout = properties.confirmTimeout();
-		CorrelationData.Confirm confirm;
 		try {
-			confirm = correlationData.getFuture().get(confirmTimeout.toMillis(), TimeUnit.MILLISECONDS);
+			return correlationData.getFuture().get(confirmTimeout.toMillis(), TimeUnit.MILLISECONDS);
 		}
 		catch (TimeoutException ex) {
 			throw new PublishException(PublishException.Reason.TIMEOUT,
@@ -75,6 +76,10 @@ public class ConfirmedMessagePublisher {
 			throw new PublishException(PublishException.Reason.CONFIRM_FAILED,
 					"publisher confirm failed outboxId=" + event.getId(), ex.getCause());
 		}
+	}
+
+	private void verifyBrokerAcceptedAndRouted(OutboxEvent event, CorrelationData correlationData,
+			CorrelationData.Confirm confirm) {
 		if (!confirm.ack()) {
 			throw new PublishException(PublishException.Reason.NACK,
 					"broker nacked message outboxId=%s reason=%s".formatted(event.getId(), confirm.reason()));

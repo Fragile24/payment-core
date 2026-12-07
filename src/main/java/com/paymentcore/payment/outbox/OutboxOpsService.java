@@ -1,6 +1,6 @@
 package com.paymentcore.payment.outbox;
 
-import com.paymentcore.common.api.InvalidQueryParameterException;
+import com.paymentcore.common.api.QueryParameters;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -19,6 +19,28 @@ import java.util.UUID;
 public class OutboxOpsService {
 
 	private static final int MAX_BATCH_REPLAY_LIMIT = 100;
+
+	private static final String REPLAY_MODE_SINGLE = "single";
+
+	private static final String REPLAY_MODE_BATCH = "batch";
+
+	private static final String REPLAY_FAILED_BATCH_SQL = """
+			UPDATE outbox_events
+			SET status = 'PENDING',
+			    attempts = 0,
+			    last_error = NULL,
+			    next_attempt_at = LEAST(now(), ?),
+			    version = version + 1
+			WHERE id IN (
+			    SELECT id
+			    FROM outbox_events
+			    WHERE status = 'FAILED'
+			    ORDER BY created_at ASC
+			    LIMIT ?
+			    FOR UPDATE SKIP LOCKED
+			)
+			RETURNING id
+			""";
 
 	private static final Logger log = LoggerFactory.getLogger(OutboxOpsService.class);
 
@@ -59,7 +81,7 @@ public class OutboxOpsService {
 			.orElseThrow(() -> new NotFoundException(outboxEventId));
 		event.replay();
 		eventPublisher.publishEvent(new OutboxPublisher.Created(event.getId()));
-		metrics.recordReplayed("single", 1);
+		metrics.recordReplayed(REPLAY_MODE_SINGLE, 1);
 		log.info("Outbox event replayed outboxId={} eventType={} aggregateId={}", event.getId(), event.getEventType(),
 				event.getAggregateId());
 		return EventResponse.from(event);
@@ -67,32 +89,11 @@ public class OutboxOpsService {
 
 	@Transactional
 	public BatchReplayResponse replayFailed(int limit) {
-		if (limit < 1 || limit > MAX_BATCH_REPLAY_LIMIT) {
-			throw new InvalidQueryParameterException("limit",
-					"Limit must be between 1 and " + MAX_BATCH_REPLAY_LIMIT + ".");
-		}
-		Timestamp jvmNow = Timestamp.from(Instant.now());
-		List<UUID> replayedIds = jdbc.queryForList("""
-				UPDATE outbox_events
-				SET status = 'PENDING',
-				    attempts = 0,
-				    last_error = NULL,
-				    next_attempt_at = LEAST(now(), ?),
-				    version = version + 1
-				WHERE id IN (
-				    SELECT id
-				    FROM outbox_events
-				    WHERE status = 'FAILED'
-				    ORDER BY created_at ASC
-				    LIMIT ?
-				    FOR UPDATE SKIP LOCKED
-				)
-				RETURNING id
-				""", UUID.class, jvmNow, limit);
-		for (UUID id : replayedIds) {
-			eventPublisher.publishEvent(new OutboxPublisher.Created(id));
-		}
-		metrics.recordReplayed("batch", replayedIds.size());
+		QueryParameters.requireLimit(limit, MAX_BATCH_REPLAY_LIMIT);
+		Timestamp skewSafeCutoff = Timestamp.from(Instant.now());
+		List<UUID> replayedIds = jdbc.queryForList(REPLAY_FAILED_BATCH_SQL, UUID.class, skewSafeCutoff, limit);
+		replayedIds.forEach((id) -> eventPublisher.publishEvent(new OutboxPublisher.Created(id)));
+		metrics.recordReplayed(REPLAY_MODE_BATCH, replayedIds.size());
 		log.info("Batch replayed failed outbox events count={}", replayedIds.size());
 		return new BatchReplayResponse(replayedIds.size(), List.copyOf(replayedIds));
 	}
